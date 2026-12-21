@@ -66,8 +66,8 @@ const PROFILES = {
     sessionDb: path.join(home, '.workbuddy', 'workbuddy.db'),
     modelsFile: path.join(home, '.workbuddy', 'models.json'),
     // billing/积分/签到/无感登录 API host（与 auth.domain 一致；国际版为 www.workbuddy.ai）
-    apiHost: 'https://www.codebuddy.cn',
-    capabilities: { accounts: true, sessions: true, models: true, stashPrompt: true, theme: true, checkin: true, growthDaily: true },
+    apiHost: 'https://www.workbuddy.cn',
+    capabilities: { accounts: true, sessions: true, models: true, stashPrompt: true, theme: true, checkin: true, growthDaily: true, sharedPool: true },
     targetHints: ['workbuddy'],
   },
   'workbuddy-ai': {
@@ -81,7 +81,7 @@ const PROFILES = {
     // 两者独立（勿改共用）。“从 XX 导入”即把另一端文件中的模型合并进本端文件。
     modelsFile: path.join(home, '.workbuddy-ai', 'models.json'),
     apiHost: 'https://www.workbuddy.ai',
-    capabilities: { accounts: true, sessions: true, models: true, stashPrompt: true, theme: true, checkin: true, growthDaily: false, builtinAutomations: false },
+    capabilities: { accounts: true, sessions: true, models: true, stashPrompt: true, theme: true, checkin: true, growthDaily: false, builtinAutomations: false, sharedPool: true },
     targetHints: ['workbuddy ai', 'workbuddy'],
   },
   'codebuddy-cn': {
@@ -92,12 +92,14 @@ const PROFILES = {
     userDataRoot: path.join(appSupport, 'CodeBuddy CN'),
     dataRoot: path.join(home, '.codebuddy'),
     authFile: path.join(sharedDataDir(), 'profiles', 'codebuddy-cn', 'native-current.info'),
-    sessionDb: path.join(appSupport, 'CodeBuddy CN', 'codebuddy-sessions.vscdb'),
+    // CodeBuddy 5.x 把会话目录迁到 <~/.codebuddy>/codebuddy.db（conversations 表）；
+    // 旧的 codebuddy-sessions.vscdb 仅保留历史数据，不再写入。
+    sessionDb: path.join(home, '.codebuddy', 'codebuddy.db'),
     // CodeBuddy 的自定义模型配置由 Electron 主进程写入用户目录；
     // User/globalStorage/state.vscdb 只保存 VS Code 状态，不是模型配置。
     modelsFile: path.join(home, '.codebuddy', 'models.json'),
     apiHost: 'https://www.codebuddy.cn',
-    capabilities: { accounts: true, sessions: true, models: true, stashPrompt: false, nativeComposer: true, theme: true, themeTakeover: false, enhance: false, panelAppearance: 'light', robotStyle: 'black', apiTransport: 'cdp', checkin: true, growthDaily: true },
+    capabilities: { accounts: true, sessions: true, models: true, stashPrompt: false, nativeComposer: true, theme: true, themeTakeover: false, enhance: false, panelAppearance: 'native', robotStyle: 'black', apiTransport: 'cdp', checkin: true, growthDaily: true, sharedPool: true, automationRecycleBin: false },
     targetHints: ['codebuddy cn'],
   },
   'codebuddy-intl': {
@@ -108,13 +110,88 @@ const PROFILES = {
     userDataRoot: path.join(appSupport, 'CodeBuddy'),
     dataRoot: path.join(home, '.codebuddy'),
     authFile: path.join(sharedDataDir(), 'profiles', 'codebuddy-intl', 'native-current.info'),
-    sessionDb: path.join(appSupport, 'CodeBuddy', 'codebuddy-sessions.vscdb'),
+    sessionDb: path.join(home, '.codebuddy', 'codebuddy.db'),
     modelsFile: path.join(home, '.codebuddy', 'models.json'),
     apiHost: 'https://www.codebuddy.ai',
-    capabilities: { accounts: true, sessions: true, models: true, stashPrompt: false, nativeComposer: true, theme: true, themeTakeover: false, enhance: false, panelAppearance: 'light', robotStyle: 'black', apiTransport: 'cdp', checkin: false, builtinAutomations: false },
+    capabilities: { accounts: true, sessions: true, models: true, stashPrompt: false, nativeComposer: true, theme: true, themeTakeover: false, enhance: false, panelAppearance: 'native', robotStyle: 'black', apiTransport: 'cdp', checkin: false, builtinAutomations: false, sharedPool: true, automationRecycleBin: false },
     targetHints: ['codebuddy'],
   },
 };
+
+function isForeignWorkBuddyConfigName(value, isAi) {
+  const raw = String(value || '').trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  const base = raw.slice(raw.lastIndexOf('/') + 1).toLowerCase();
+  if (!base) return true;
+  if (base === '.codebuddy' || base === 'codebuddy' || base === '.codebuddy-cn' || base === 'codebuddy-cn') return true;
+  if (isAi) return base === '.workbuddy' || base === 'workbuddy';
+  return base === '.workbuddy-ai' || base === 'workbuddy-ai' || base === 'workbuddyai';
+}
+
+function readBundledWorkBuddyProductConfig(profile) {
+  const appPath = String(profile && profile.appPath || '');
+  if (!appPath) return null;
+  const dir = path.dirname(appPath);
+  const candidates = /[\\/]Contents[\\/]MacOS[\\/][^\\/]+$/i.test(appPath) || /\.app$/i.test(appPath)
+    ? [path.join(appPath, 'Contents', 'Resources', 'app.asar.unpacked', 'cli', 'product.json'),
+       path.join(appPath, 'Contents', 'Resources', 'app.asar', 'cli', 'product.json')]
+    : [path.join(dir, 'resources', 'app.asar.unpacked', 'cli', 'product.json'),
+       path.join(dir, '..', 'resources', 'app.asar.unpacked', 'cli', 'product.json'),
+       path.join(dir, '..', '..', 'resources', 'app.asar.unpacked', 'cli', 'product.json')];
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8'));
+      if (parsed && typeof parsed === 'object') return parsed;
+    } catch (_) {}
+  }
+  return null;
+}
+
+// WorkBuddy resolves its cache/data root from WORKBUDDY_CONFIG_DIR or from the
+// bundled product config (config.customUserDataDir / dataFolderName). Mirror
+// that choice so WorkDaddy and WorkBuddy keep reading the same directory, while
+// ignoring stale variables inherited from CodeBuddy/sibling terminals (#17).
+function resolveWorkBuddyDataRoot(base, options = {}) {
+  if (!base || base.kind !== 'workbuddy') return base && base.dataRoot;
+  const env = options.env || process.env;
+  const homeDir = options.home || os.homedir();
+  const isAi = base.id === 'workbuddy-ai';
+  const accept = (value, { requireDatabase = false } = {}) => {
+    const raw = String(value || '').trim();
+    if (!raw) return '';
+    const expanded = raw === '~' || raw.startsWith('~/') || raw.startsWith('~\\') ? path.join(homeDir, raw.slice(1)) : raw;
+    if (!path.isAbsolute(expanded)) return '';
+    const resolved = path.resolve(expanded);
+    if (isForeignWorkBuddyConfigName(path.basename(resolved), isAi)) return '';
+    if (requireDatabase) {
+      try { if (!fs.statSync(path.join(resolved, 'workbuddy.db')).isFile()) return ''; } catch (_) { return ''; }
+    }
+    return resolved;
+  };
+  for (const key of ['WORKBUDDY_CONFIG_DIR', 'CODEBUDDY_CONFIG_DIR']) {
+    const resolved = accept(env[key], { requireDatabase: true });
+    if (resolved) return resolved;
+  }
+  const folder = String(env.WORKBUDDY_DATA_FOLDER_NAME || '').trim();
+  if (folder && !/[\\/]/.test(folder) && folder !== '.' && folder !== '..' && !isForeignWorkBuddyConfigName(folder, isAi)) {
+    const candidate = path.resolve(homeDir, folder);
+    try { if (fs.statSync(path.join(candidate, 'workbuddy.db')).isFile()) return candidate; } catch (_) {}
+  }
+  const product = readBundledWorkBuddyProductConfig(base);
+  if (product) {
+    const custom = product.config && typeof product.config.customUserDataDir === 'string'
+      ? product.config.customUserDataDir.trim() : '';
+    if (custom) {
+      const resolved = path.isAbsolute(custom) ? accept(custom) : accept(path.join(homeDir, custom));
+      if (resolved) return resolved;
+    }
+    const folderName = typeof product.dataFolderName === 'string' ? product.dataFolderName.trim() : '';
+    if (folderName && !/[\\/]/.test(folderName) && folderName !== '.' && folderName !== '..' &&
+        !isForeignWorkBuddyConfigName(folderName, isAi)) {
+      return path.resolve(homeDir, folderName);
+    }
+  }
+  return base.dataRoot;
+}
 
 function applyWorkBuddyTarget(profile, target) {
   if (!target || !target.configured || !target.binary) return profile;
@@ -152,11 +229,20 @@ function applyWorkBuddyTarget(profile, target) {
 function getProfile(id = process.env.WBSWITCH_PROFILE || 'workbuddy-cn', options = {}) {
   const key = String(id || '').trim().toLowerCase();
   if (PROFILES[key]) {
-    const base = PROFILES[key];
+    let base = PROFILES[key];
     if (base.kind !== 'workbuddy') return base;
     const platform = options.platform || process.platform;
     const env = options.env || process.env;
     const dataDir = options.dataDir || env.WBSWITCH_DATA_DIR || profileDataDir(base);
+    const dataRoot = resolveWorkBuddyDataRoot(base, { ...options, env });
+    if (dataRoot && dataRoot !== base.dataRoot) {
+      base = {
+        ...base,
+        dataRoot,
+        sessionDb: path.join(dataRoot, 'workbuddy.db'),
+        modelsFile: path.join(dataRoot, 'models.json'),
+      };
+    }
     const target = readWorkBuddyTarget({ dataDir, profileId: key, env, platform });
     return applyWorkBuddyTarget(base, target);
   }
@@ -194,4 +280,4 @@ function profileDataDir(profile, configured) {
   return path.join(sharedDataDir(), 'profiles', profile.id);
 }
 
-module.exports = { isCodeBuddyBinary, PROFILES, applyWorkBuddyTarget, getProfile, listProfiles, listInstalledModelSources, profileDataDir, sharedDataDir };
+module.exports = { isCodeBuddyBinary, PROFILES, applyWorkBuddyTarget, getProfile, listProfiles, listInstalledModelSources, profileDataDir, sharedDataDir, resolveWorkBuddyDataRoot };

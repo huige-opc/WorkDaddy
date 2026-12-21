@@ -49,6 +49,68 @@
     return findModernToolbar(doc) || findLegacyToolbar(doc);
   }
 
+  // Shared geometry for conversation-owned overlays. The shell can remain
+  // mounted at its old size behind a fullscreen artifact preview.
+  function findConversationArea(doc, preferred) {
+    if (!doc || typeof doc.querySelectorAll !== 'function') return null;
+    var win = doc.defaultView;
+    function visibleRect(node) {
+      if (!node || node.isConnected === false) return null;
+      for (var p = node; p && p !== doc; p = p.parentElement) {
+        var css = win && win.getComputedStyle ? win.getComputedStyle(p) : null;
+        if (css && (css.display === 'none' || css.visibility === 'hidden' ||
+            css.visibility === 'collapse' || css.opacity === '0')) return null;
+      }
+      var box = node.getBoundingClientRect();
+      if (!box || box.width <= 0 || box.height <= 0) return null;
+      var left = Math.max(0, box.left), top = Math.max(0, box.top);
+      var right = Math.min(win && win.innerWidth || box.right, box.right);
+      var bottom = Math.min(win && win.innerHeight || box.bottom, box.bottom);
+      return right > left && bottom > top ? { left:left, top:top, right:right, bottom:bottom,
+        width:right-left, height:bottom-top } : null;
+    }
+    var own = preferred && preferred.closest && preferred.closest('.conversation-shell');
+    var shells = own ? [own] : Array.from(doc.querySelectorAll('.conversation-shell'));
+    // The teams New Task page has no conversation shell until its first
+    // message is sent. Anchor to the route body; the tab is in the left sidebar
+    // and the composer is only a small part of the page.
+    if (!shells.length && doc.querySelector) {
+      var tabs = Array.from(doc.querySelectorAll('button.conversation-list-tab-button'));
+      for (var t = 0; t < tabs.length; t++) {
+        var tab = tabs[t];
+        var label = (tab.innerText || tab.textContent || tab.getAttribute('aria-label') || '').trim();
+        var selected = tab.getAttribute('aria-selected') === 'true' ||
+          /(^|\s)active(\s|$)/.test(String(tab.className || ''));
+        if (!selected || !/^(新建任务|New Task)$/i.test(label)) continue;
+        var homeBody = doc.querySelector('main.wb-home-route > .wb-home-route__body');
+        var homeBodyRect = visibleRect(homeBody);
+        if (homeBodyRect) return { element:homeBody, rect:homeBodyRect, kind:'new-task' };
+      }
+    }
+    // Only old clients may use the legacy chat host. A missing modern shell
+    // must not fall back to the teams grid or the whole application window.
+    if (!shells.length && !doc.querySelector('.teams-container,.conversation-page-chrome')) {
+      shells = Array.from(doc.querySelectorAll('.chat-container'));
+    }
+    var previews = Array.from(doc.querySelectorAll('.detail-panel-container'));
+    var fallback = shells.length ? { element:shells[0], rect:null } : null;
+    for (var i = 0; i < shells.length; i++) {
+      var rect = visibleRect(shells[i]);
+      if (!rect) continue;
+      for (var j = 0; j < previews.length && rect; j++) {
+        var cover = visibleRect(previews[j]);
+        if (!cover || cover.top > rect.top || cover.bottom < rect.bottom ||
+            cover.right <= rect.left || cover.left >= rect.right) continue;
+        if (cover.left <= rect.left && cover.right >= rect.right) rect = null;
+        else if (cover.right >= rect.right) rect.right = cover.left;
+        else if (cover.left <= rect.left) rect.left = cover.right;
+        if (rect) rect.width = rect.right - rect.left;
+      }
+      if (rect) return { element:shells[i], rect:rect };
+    }
+    return fallback;
+  }
+
   function findMessageNavigationSurface(doc) {
     if (!doc || typeof doc.querySelector !== 'function') return null;
     try {
@@ -391,14 +453,36 @@
     return findModernQueueAdapter(doc) || findLegacyQueueAdapter(doc);
   }
 
+  // The conversation-list click handler is the only public path that performs
+  // the real route transition. Its minified body is rewritten between releases,
+  // so match a group of stable string/property markers instead of one release's
+  // private symbols. Groups are OR'd with each other; markers inside a group are
+  // AND'd. Prefer the newest group first so a build that carries several marker
+  // sets is classified by the current contract.
+  var CONVERSATION_NAVIGATION_MARKER_GROUPS = [
+    // WorkBuddy >= 5.7: ConversationList loader. Dedupes on loadSession, reads
+    // options.conversationEngineRouteTarget and honours preserveListView.
+    ['preserveListView', 'conversationEngineRouteTarget', 'loadSession'],
+    // WorkBuddy <= 5.6: hover peek dismissal plus task route sync. Both symbols
+    // were dropped in 5.7, so this group only matches older renderers.
+    ['dismissHoverPeek', 'syncTaskRouteFromClick'],
+  ];
+
   function functionLooksLikeConversationNavigation(value, nativeCodeBuddy) {
     if (typeof value !== 'function') return false;
     try {
       var source = Function.prototype.toString.call(value);
       if (nativeCodeBuddy && source.indexOf('SessionLoadCancelledError') >= 0 &&
           source.indexOf('getPendingMessageTracker') >= 0 && source.indexOf('getInitialMessages') >= 0) return true;
-      return source.indexOf('dismissHoverPeek') >= 0 &&
-        source.indexOf('syncTaskRouteFromClick') >= 0;
+      for (var gi = 0; gi < CONVERSATION_NAVIGATION_MARKER_GROUPS.length; gi++) {
+        var group = CONVERSATION_NAVIGATION_MARKER_GROUPS[gi];
+        var matched = true;
+        for (var mi = 0; mi < group.length; mi++) {
+          if (source.indexOf(group[mi]) < 0) { matched = false; break; }
+        }
+        if (matched) return true;
+      }
+      return false;
     } catch (_) {
       return false;
     }
@@ -447,9 +531,10 @@
     return isSessionsResource(resource) ? resource : null;
   }
 
-  // WorkBuddy's conversation list owns the real navigation path. Prefer the
-  // official SDK/navigation handler; adapter.emit is retained for older builds
-  // whose list did not expose the handler through React hooks.
+  // WorkBuddy's conversation list owns the real navigation path, so prefer the
+  // official handler found in its React hooks (or the session-navigation SDK
+  // when a build exposes it). adapter.emit is retained for older builds whose
+  // list did not expose the handler at all.
   function findConversationActivationApi(doc, options) {
     var nativeCodeBuddy = !!(options && /^codebuddy-(cn|intl)$/.test(options.profileId));
     var found = findQueueAdapter(doc);
@@ -457,18 +542,15 @@
     var resource = findSessionsResource(doc);
     var handler = findConversationNavigationHandler(doc, nativeCodeBuddy);
     var sdkNavigate = null;
-    var sdkNavigateKind = '';
     try {
       var conversations = typeof window !== 'undefined' && window.wb && window.wb.conversations;
+      // Only a real route transition may be treated as authoritative. The
+      // sibling `setCurrentConversation` looks similar but merely reports the
+      // active conversation to the main process; it never navigates, so a
+      // fallback onto it produced an "official-dispatched" log with no page
+      // change and retried until the activation timeout.
       if (conversations && typeof conversations.navigateToSession === 'function') {
         sdkNavigate = conversations.navigateToSession;
-        sdkNavigateKind = 'navigateToSession';
-      } else if (conversations && typeof conversations.setCurrentConversation === 'function') {
-        // Current WorkBuddy exposes the official route transition under this
-        // SDK name. It is authoritative even while React has not mounted the
-        // sidebar handler yet, which is the common post-reload window.
-        sdkNavigate = conversations.setCurrentConversation;
-        sdkNavigateKind = 'setCurrentConversation';
       }
     } catch (_) {}
     if (!handler && !sdkNavigate && (nativeCodeBuddy || !adapter || typeof adapter.emit !== 'function')) return null;
@@ -499,7 +581,7 @@
             Promise.resolve(handler(id, '', false, false, nativeCodeBuddy ? undefined : {})).catch(function () {});
           } else if (sdkNavigate) {
             var conversationsApi = (typeof window !== 'undefined' && window.wb && window.wb.conversations) || null;
-            Promise.resolve(sdkNavigate.call(conversationsApi, id, sdkNavigateKind === 'navigateToSession' ? { ensureLoaded: true } : undefined)).catch(function () {});
+            Promise.resolve(sdkNavigate.call(conversationsApi, id, { ensureLoaded: true })).catch(function () {});
           } else {
             adapter.emit('jump-to-conversation', {
               source: 'tencent-docs',
@@ -582,6 +664,7 @@
     draftStorageKey: draftStorageKey,
     collectMessageNavigationTurnsFromMessages: collectMessageNavigationTurnsFromMessages,
     findComposerToolbar: findComposerToolbar,
+    findConversationArea: findConversationArea,
     findCodeBuddySendButton: findCodeBuddySendButton,
     findLegacyQueueAdapter: findLegacyQueueAdapter,
     findModernQueueAdapter: findModernQueueAdapter,

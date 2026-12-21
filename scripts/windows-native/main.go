@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -31,6 +32,7 @@ const (
 	exitAccessDenied      = 11
 	exitIdentityMismatch  = 12
 	exitPreserveLifecycle = 13
+	exitChildSpawnBlocked = 16
 	exitUsage             = 20
 
 	processTerminate               = 0x0001
@@ -76,6 +78,7 @@ var (
 	procQueryFullProcessImageName = kernel32.NewProc("QueryFullProcessImageNameW")
 	procTerminateProcess          = kernel32.NewProc("TerminateProcess")
 	procWaitForSingleObject       = kernel32.NewProc("WaitForSingleObject")
+	procSetThreadExecutionState   = kernel32.NewProc("SetThreadExecutionState")
 	procMessageBoxW               = user32.NewProc("MessageBoxW")
 	procGetShellWindow            = user32.NewProc("GetShellWindow")
 	procGetWindowThreadProcessID  = user32.NewProc("GetWindowThreadProcessId")
@@ -469,6 +472,33 @@ func executableDir() (string, error) {
 	return filepath.Dir(exe), nil
 }
 
+func resolveInstallDir(appDir string) (string, error) {
+	if !filepath.IsAbs(appDir) {
+		return "", fmt.Errorf("安装目录不是绝对路径")
+	}
+	root := filepath.Clean(appDir)
+	if root == "" || root == string(filepath.Separator) || filepath.Dir(root) == root {
+		return "", fmt.Errorf("安装目录路径无效")
+	}
+	return root, nil
+}
+
+func resolveInstallPath(appDir string, parts ...string) (string, error) {
+	root, err := resolveInstallDir(appDir)
+	if err != nil {
+		return "", err
+	}
+	if len(parts) == 0 {
+		return "", fmt.Errorf("安装文件相对路径为空")
+	}
+	joined := filepath.Join(append([]string{root}, parts...)...)
+	rel, err := filepath.Rel(root, joined)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("安装文件路径越界")
+	}
+	return joined, nil
+}
+
 func normalizeProfile(profile string) string {
 	switch strings.ToLower(strings.TrimSpace(profile)) {
 	case profileAI:
@@ -538,6 +568,165 @@ func productName(profile string) string {
 	return "WorkDaddy"
 }
 
+func isOfficialWorkBuddyProfile(profile string) bool {
+	return profile == profileCN || profile == profileAI
+}
+
+func officialWorkBuddyAppName(profile string) string {
+	if profile == profileAI {
+		return "WorkBuddyAI-app.exe"
+	}
+	return "WorkBuddy-app.exe"
+}
+
+func officialWorkBuddyLauncherName(profile string) string {
+	if profile == profileAI {
+		return "WorkBuddyAI.exe"
+	}
+	return "WorkBuddy.exe"
+}
+
+// 5.12+ official WorkBuddy keeps the real Electron main program under
+// <installRoot>\versions\<ver>\<Product>-app.exe; the top-level launcher does
+// not forward the CDP flag. Resolve the newest existing versioned main program
+// from the same install root so stale target files or official updates cannot
+// break process detection, termination, or CDP startup.
+func officialWorkBuddyInstallRoot(profile, binary string) string {
+	if !isOfficialWorkBuddyProfile(profile) || strings.TrimSpace(binary) == "" {
+		return ""
+	}
+	cleaned := filepath.Clean(strings.TrimSpace(binary))
+	base := filepath.Base(cleaned)
+	parent := filepath.Dir(cleaned)
+	if strings.EqualFold(base, officialWorkBuddyLauncherName(profile)) {
+		return parent
+	}
+	if !strings.EqualFold(base, officialWorkBuddyAppName(profile)) {
+		return ""
+	}
+	versionsDir := filepath.Dir(parent)
+	if strings.EqualFold(filepath.Base(versionsDir), "versions") {
+		return filepath.Dir(versionsDir)
+	}
+	return parent
+}
+
+func isVersionedOfficialWorkBuddyBinary(profile, binary string) bool {
+	if !isOfficialWorkBuddyProfile(profile) {
+		return false
+	}
+	cleaned := filepath.Clean(strings.TrimSpace(binary))
+	if !strings.EqualFold(filepath.Base(cleaned), officialWorkBuddyAppName(profile)) {
+		return false
+	}
+	return strings.EqualFold(filepath.Base(filepath.Dir(filepath.Dir(cleaned))), "versions")
+}
+
+func parseVersionDirName(name string) ([]int, bool) {
+	if name == "" {
+		return nil, false
+	}
+	parts := strings.Split(name, ".")
+	if len(parts) > 4 {
+		return nil, false
+	}
+	result := make([]int, 0, len(parts))
+	for _, part := range parts {
+		if part == "" {
+			return nil, false
+		}
+		for _, r := range part {
+			if r < '0' || r > '9' {
+				return nil, false
+			}
+		}
+		value, err := strconv.Atoi(part)
+		if err != nil {
+			return nil, false
+		}
+		result = append(result, value)
+	}
+	return result, true
+}
+
+func compareVersionDirNames(left, right string) int {
+	leftParts, leftOK := parseVersionDirName(left)
+	rightParts, rightOK := parseVersionDirName(right)
+	if leftOK && rightOK {
+		count := len(leftParts)
+		if len(rightParts) > count {
+			count = len(rightParts)
+		}
+		for index := 0; index < count; index++ {
+			leftValue, rightValue := 0, 0
+			if index < len(leftParts) {
+				leftValue = leftParts[index]
+			}
+			if index < len(rightParts) {
+				rightValue = rightParts[index]
+			}
+			if leftValue > rightValue {
+				return 1
+			}
+			if leftValue < rightValue {
+				return -1
+			}
+		}
+		return 0
+	}
+	if leftOK {
+		return 1
+	}
+	if rightOK {
+		return -1
+	}
+	return strings.Compare(left, right)
+}
+
+func resolveOfficialWorkBuddyBinary(profile, binary string) (string, string) {
+	cleaned := strings.TrimSpace(binary)
+	root := officialWorkBuddyInstallRoot(profile, cleaned)
+	if root == "" {
+		return cleaned, ""
+	}
+	entries, err := os.ReadDir(filepath.Join(root, "versions"))
+	if err != nil {
+		return cleaned, ""
+	}
+	dirs := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() {
+			dirs = append(dirs, entry.Name())
+		}
+	}
+	sort.SliceStable(dirs, func(i, j int) bool {
+		return compareVersionDirNames(dirs[i], dirs[j]) > 0
+	})
+	for _, dir := range dirs {
+		versionDir := filepath.Join(root, "versions", dir)
+		children, err := os.ReadDir(versionDir)
+		if err != nil {
+			continue
+		}
+		for _, child := range children {
+			if child.IsDir() || !strings.EqualFold(child.Name(), officialWorkBuddyAppName(profile)) {
+				continue
+			}
+			candidate := filepath.Join(versionDir, child.Name())
+			info, err := os.Stat(candidate)
+			if err != nil || info.IsDir() {
+				continue
+			}
+			version := ""
+			if _, ok := parseVersionDirName(dir); ok {
+				version = dir
+			}
+			return filepath.Clean(candidate), version
+		}
+	}
+	return cleaned, ""
+}
+
 func configuredTarget(profile string) workBuddyTarget {
 	dir, err := dataDir(profile)
 	if err != nil {
@@ -576,6 +765,17 @@ func configuredTarget(profile string) workBuddyTarget {
 	}
 	target.Binary = filepath.Clean(configuredBinary)
 	target.ProcessNames = processNames
+	if isOfficialWorkBuddyProfile(profile) &&
+		(strings.EqualFold(strings.TrimSpace(target.ClientType), "official") || officialWorkBuddyInstallRoot(profile, target.Binary) != "") {
+		if resolved, version := resolveOfficialWorkBuddyBinary(profile, target.Binary); resolved != "" {
+			target.Binary = resolved
+			target.ClientType = "official"
+			target.ProcessNames = []string{filepath.Base(resolved)}
+			if version != "" {
+				target.Version = version
+			}
+		}
+	}
 	return target
 }
 
@@ -621,6 +821,32 @@ func codeBuddyExplicitBinaryMatches(profile, binary string) bool {
 	return codeBuddyBinaryMatches(profile, binary)
 }
 
+func preferredRunningWorkBuddyExe(records []processRecord) string {
+	first := ""
+	app := ""
+	for _, record := range records {
+		path := strings.TrimSpace(record.Path)
+		if path == "" {
+			continue
+		}
+		base := strings.ToLower(filepath.Base(path))
+		if !strings.HasPrefix(base, "workbuddy") || !strings.HasSuffix(base, ".exe") {
+			continue
+		}
+		if strings.HasSuffix(base, "-app.exe") {
+			if app == "" {
+				app = path
+			}
+		} else if first == "" {
+			first = path
+		}
+	}
+	if app != "" {
+		return app
+	}
+	return first
+}
+
 func workBuddyImage(profile string) string {
 	if profile == profileCodeCN {
 		return "CodeBuddy CN.exe"
@@ -633,6 +859,9 @@ func workBuddyImage(profile string) string {
 	}
 	if profile == profileAI {
 		return "WorkBuddyAI.exe"
+	}
+	if profile == profileCN {
+		return "WorkBuddy.exe"
 	}
 	return "WorkBuddy.exe"
 }
@@ -675,6 +904,17 @@ func targetForBinary(profile, binary string) workBuddyTarget {
 	if (profile == profileCodeCN || profile == profileCodeIntl) &&
 		!codeBuddyExplicitBinaryMatches(profile, binary) {
 		return workBuddyTarget{}
+	}
+	if isOfficialWorkBuddyProfile(profile) {
+		base := filepath.Base(binary)
+		if strings.EqualFold(base, officialWorkBuddyLauncherName(profile)) ||
+			strings.EqualFold(base, officialWorkBuddyAppName(profile)) {
+			resolved, version := resolveOfficialWorkBuddyBinary(profile, binary)
+			return workBuddyTarget{
+				ProfileID: profile, ClientType: "official", Binary: filepath.Clean(resolved), Version: version,
+				ProcessNames: []string{filepath.Base(resolved)},
+			}
+		}
 	}
 	return workBuddyTarget{ProfileID: profile, Binary: filepath.Clean(binary), ProcessNames: processNamesForBinary(binary)}
 }
@@ -740,6 +980,18 @@ func matchingWorkBuddyProcessesForTarget(profile string, target workBuddyTarget)
 	if len(target.ProcessNames) > 0 {
 		expectedNames = target.ProcessNames
 	}
+	officialRoot := ""
+	if isOfficialWorkBuddyProfile(profile) && strings.TrimSpace(target.Binary) != "" &&
+		(strings.EqualFold(strings.TrimSpace(target.ClientType), "official") || officialWorkBuddyInstallRoot(profile, target.Binary) != "") {
+		effective := target.Binary
+		if resolved, _ := resolveOfficialWorkBuddyBinary(profile, target.Binary); resolved != "" {
+			effective = resolved
+		}
+		officialRoot = officialWorkBuddyInstallRoot(profile, effective)
+		if officialRoot != "" && isVersionedOfficialWorkBuddyBinary(profile, effective) {
+			expectedNames = []string{officialWorkBuddyAppName(profile)}
+		}
+	}
 	matched := make([]processRecord, 0)
 	for _, record := range records {
 		nameMatches := false
@@ -752,6 +1004,11 @@ func matchingWorkBuddyProcessesForTarget(profile string, target workBuddyTarget)
 		pathMatches := target.Binary == "" || (record.Path != "" &&
 			samePath(filepath.Dir(record.Path), filepath.Dir(target.Binary)) &&
 			strings.EqualFold(filepath.Base(record.Path), record.Name))
+		if officialRoot != "" {
+			processRoot := officialWorkBuddyInstallRoot(profile, record.Path)
+			pathMatches = record.Path != "" && processRoot != "" && samePath(processRoot, officialRoot) &&
+				strings.EqualFold(filepath.Base(record.Path), record.Name)
+		}
 		identityMatches := target.Binary != "" || codeBuddyBinaryMatches(profile, record.Path)
 		if nameMatches && pathMatches && identityMatches {
 			matched = append(matched, record)
@@ -789,6 +1046,13 @@ func readLockPID(path string) int {
 	return owner.PID
 }
 
+// A different snapshot name proves a recycled PID is unrelated. A matching or
+// unavailable name never authorizes termination or bypasses exact path checks.
+func processNameDiffers(actualName, expectedPath string) bool {
+	return actualName != "" && expectedPath != "" &&
+		!strings.EqualFold(actualName, filepath.Base(expectedPath))
+}
+
 func inspectExactProcess(pid int, expectedPath string, label string) (bool, int, error) {
 	if pid <= 0 {
 		return false, 0, nil
@@ -809,6 +1073,9 @@ func inspectExactProcess(pid int, expectedPath string, label string) (bool, int,
 				present := false
 				for _, record := range records {
 					if record.PID == uint32(pid) {
+						if processNameDiffers(record.Name, expectedPath) {
+							return false, 0, nil
+						}
 						present = true
 						break
 					}
@@ -816,7 +1083,7 @@ func inspectExactProcess(pid int, expectedPath string, label string) (bool, int,
 				if !present {
 					return false, 0, nil
 				}
-				return false, exitAccessDenied, fmt.Errorf("PID %d cannot be inspected at standard privilege", pid)
+				return false, exitAccessDenied, fmt.Errorf("PID %d cannot be inspected with the current launcher permissions: %w", pid, err)
 			}
 			return false, exitFailure, err
 		}
@@ -828,6 +1095,9 @@ func inspectExactProcess(pid int, expectedPath string, label string) (bool, int,
 		return false, exitIdentityMismatch, fmt.Errorf("PID %d %s executable path is unavailable", pid, label)
 	}
 	if !samePath(actual, expectedPath) {
+		if processNameDiffers(filepath.Base(actual), expectedPath) {
+			return false, 0, nil
+		}
 		return false, exitIdentityMismatch, fmt.Errorf("PID %d is %s, expected %s", pid, actual, expectedPath)
 	}
 	return true, 0, nil
@@ -844,7 +1114,7 @@ func terminateExactProcess(pid int, expectedPath string, label string) (bool, in
 	handle, err := openProcess(uint32(pid), processTerminate|synchronize|processQueryLimitedInformation)
 	if err != nil {
 		if errors.Is(err, syscall.ERROR_ACCESS_DENIED) {
-			return false, exitAccessDenied, fmt.Errorf("PID %d %s cannot be terminated at standard privilege", pid, label)
+			return false, exitAccessDenied, fmt.Errorf("PID %d %s cannot be terminated with the current launcher permissions: %w", pid, label, err)
 		}
 		return false, exitFailure, err
 	}
@@ -855,7 +1125,7 @@ func terminateExactProcess(pid int, expectedPath string, label string) (bool, in
 	result, _, callErr := procTerminateProcess.Call(uintptr(handle), 0)
 	if result == 0 {
 		if errors.Is(callErr, syscall.ERROR_ACCESS_DENIED) {
-			return false, exitAccessDenied, fmt.Errorf("PID %d %s cannot be terminated at standard privilege", pid, label)
+			return false, exitAccessDenied, fmt.Errorf("PID %d %s cannot be terminated with the current launcher permissions: %w", pid, label, callErr)
 		}
 		return false, exitFailure, callErr
 	}
@@ -1327,31 +1597,84 @@ func appendLog(dir string, args ...any) *os.File {
 	return file
 }
 
-func runNodeLauncher(appDir, profile string) int {
+func startupFailureMessage(code int) string {
+	var detail string
+	switch code {
+	case 3:
+		detail = "等待 WorkBuddy 调试端口超时。请确认官方更新已完成，并完全退出旧实例后从 WorkDaddy 重试。"
+	case exitAccessDenied:
+		detail = "无法以当前权限检查或关闭旧 WorkBuddy 实例。请手动退出旧实例，检查 WorkBuddy 的兼容性设置，取消“以管理员身份运行”后重试。"
+	case exitIdentityMismatch:
+		detail = "无法验证旧进程的路径、账号或会话身份，已停止操作。请手动退出旧实例后重试；若仍失败，请重新选择客户端安装路径。"
+	case exitPreserveLifecycle:
+		detail = "无法安全确认当前组件的归属，已保留现有进程。请手动退出当前客户端及其 WorkDaddy 后重试。"
+	case 14:
+		detail = "WorkBuddy 启动进程异常退出。若官方客户端刚更新完，请先手动打开 WorkBuddy 等待更新完成，完全退出后再从 WorkDaddy 重试；具体退出码（含十六进制）见日志。"
+	case 15:
+		detail = "WorkBuddy 安装文件仍在变化或尚不完整。请等待官方更新完成后重试。"
+	case exitChildSpawnBlocked:
+		detail = "无法创建后台服务子进程（EPERM），可能被安全软件的行为分析/系统监控拦截。请先暂停或退出安全软件的保护后重试，或先手动启动后台服务（watchdog）再点击 WorkDaddy。"
+	default:
+		detail = "启动失败。请查看日志中的具体原因。"
+	}
+	return fmt.Sprintf("%s\n\n错误码：%d\n详细信息已写入 native-launcher.log。", detail, code)
+}
+
+func runNodeLauncher(appDir, profile string, releaseMutex func()) int {
+	release := func() {
+		if releaseMutex != nil {
+			releaseMutex()
+		}
+	}
+	installDir, err := resolveInstallDir(appDir)
+	if err != nil {
+		release()
+		messageBox(productName(profile), "无法确定安装目录："+err.Error(), mbOK|mbIconError)
+		return exitFailure
+	}
 	dir, err := dataDir(profile)
 	if err != nil {
+		release()
 		messageBox(productName(profile), "无法确定 WorkDaddy 数据目录："+err.Error(), mbOK|mbIconError)
 		return exitFailure
 	}
-	logFile := appendLog(dir, "launch", "profile="+profile, "appDir="+appDir)
+	logFile := appendLog(dir, "launch", "profile="+profile, "appDir="+installDir)
 	if logFile != nil {
 		defer logFile.Close()
 	}
-	node := filepath.Join(appDir, "scripts", "runtime", "node", "node.exe")
-	launcher := filepath.Join(appDir, "scripts", "win-launcher.js")
+	node, err := resolveInstallPath(installDir, "scripts", "runtime", "node", "node.exe")
+	if err != nil {
+		release()
+		messageBox(productName(profile), "安装文件路径无效："+err.Error(), mbOK|mbIconError)
+		return exitFailure
+	}
+	launcher, err := resolveInstallPath(installDir, "scripts", "win-launcher.js")
+	if err != nil {
+		release()
+		messageBox(productName(profile), "安装文件路径无效："+err.Error(), mbOK|mbIconError)
+		return exitFailure
+	}
+	scriptsDir, err := resolveInstallPath(installDir, "scripts")
+	if err != nil {
+		release()
+		messageBox(productName(profile), "安装文件路径无效："+err.Error(), mbOK|mbIconError)
+		return exitFailure
+	}
 	if _, err := os.Stat(node); err != nil {
+		release()
 		messageBox(productName(profile), "安装文件不完整：找不到内置 Node.js。请重新安装。", mbOK|mbIconError)
 		return exitFailure
 	}
 	if _, err := os.Stat(launcher); err != nil {
+		release()
 		messageBox(productName(profile), "安装文件不完整：找不到启动脚本。请重新安装。", mbOK|mbIconError)
 		return exitFailure
 	}
 
 	for {
 		cmd := exec.Command(node, launcher)
-		cmd.Dir = filepath.Join(appDir, "scripts")
-		cmd.Env = append(os.Environ(), "WBSWITCH_NATIVE_LAUNCHER=1", "WBSWITCH_PROFILE="+profile, "WBSWITCH_APP_DIR="+appDir)
+		cmd.Dir = scriptsDir
+		cmd.Env = append(os.Environ(), "WBSWITCH_NATIVE_LAUNCHER=1", "WBSWITCH_PROFILE="+profile, "WBSWITCH_APP_DIR="+installDir)
 		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 		if logFile != nil {
 			cmd.Stdout = io.MultiWriter(logFile)
@@ -1375,13 +1698,24 @@ func runNodeLauncher(appDir, profile string) int {
 			return 0
 		}
 		if code != 0 {
-			messageBox(productName(profile), fmt.Sprintf("启动失败（错误码 %d）。\n\n详细信息已写入 native-launcher.log。", code), mbOK|mbIconError)
+			release()
+			messageBox(productName(profile), startupFailureMessage(code), mbOK|mbIconError)
 		}
 		return code
 	}
 }
 
 func helperMain(appDir, profile string) (bool, int) {
+	if hasArgument("--keep-awake") {
+		flags := uintptr(0x80000003) // ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+		if hasArgument("--display-sleep") {
+			flags = 0x80000001 // ES_CONTINUOUS | ES_SYSTEM_REQUIRED
+		}
+		for {
+			_, _, _ = procSetThreadExecutionState.Call(flags)
+			time.Sleep(90 * time.Second)
+		}
+	}
 	if hasArgument("--desktop-token-status") {
 		token, err := openDesktopToken(tokenQuery)
 		if err != nil {
@@ -1487,6 +1821,15 @@ func helperMain(appDir, profile string) (bool, int) {
 		_ = json.NewEncoder(os.Stdout).Encode(matches)
 		return true, 0
 	}
+	if hasArgument("--running-workbuddy-exe") {
+		records, err := enumerateProcesses()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return true, exitFailure
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]string{"path": preferredRunningWorkBuddyExe(records)})
+		return true, 0
+	}
 	if hasArgument("--terminate-workbuddy") {
 		if binary := argumentValue("--binary"); binary != "" {
 			target := targetForBinary(profile, binary)
@@ -1576,9 +1919,19 @@ func main() {
 		messageBox(productName(profile), "无法创建启动锁："+err.Error(), mbOK|mbIconError)
 		os.Exit(exitFailure)
 	}
-	defer syscall.CloseHandle(mutex)
 	if alreadyRunning {
+		syscall.CloseHandle(mutex)
 		os.Exit(0)
 	}
-	os.Exit(runNodeLauncher(appDir, profile))
+	released := false
+	releaseMutex := func() {
+		if released {
+			return
+		}
+		released = true
+		syscall.CloseHandle(mutex)
+	}
+	code := runNodeLauncher(appDir, profile, releaseMutex)
+	releaseMutex()
+	os.Exit(code)
 }

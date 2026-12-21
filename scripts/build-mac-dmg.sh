@@ -40,6 +40,7 @@ case "$PROFILE" in
   workbuddy-cn) PACKAGE_APP_NAME="WorkDaddy"; OUT="release/macos/WorkDaddy-${VERSION}.dmg" ;;
   *) echo "未知 profile: $PROFILE" >&2; exit 2 ;;
 esac
+mkdir -p "$(dirname "$OUT")"
 
 echo "==> profile: ${PROFILE}"
 echo "==> 版本: ${VERSION}"
@@ -65,9 +66,13 @@ chmod 644 "$APP/Contents/Resources/AppIcon.icns"
 echo "==> 应用图标已同步（背景 #e1e1e1）"
 
 # 2) 覆盖运行时代码和主题配置，保留 launcher/Info.plist/壁纸/node_modules/theme-audit.js。
-for f in daemon.js markdown-preview.js renderer-api-bridge.js codebuddy-native.js codebuddy-session-store.js codebuddy-files.js toast-runtime.js toast-options.js primary-account.js account-credit-cache.js completion-report.js automation-runtime.js automation-model.js automation-packages.js automation-compatibility.js automation-transfer.js automation-discovery.js automation-likes.js automation-zip.js automation.js automation-picker.js token-refresh.js session-db.js session-fork.js session-sync.js session-dirty.js third-party-models.js secure-transfer.js session-transfer.js windows-process-boundary.js windows-installer-launch.js workbuddy-compat.js inject.js theme-patches.js theme-text-shadow.js theme-vars.js credit-segments.js credit-resource-queries.js credit-request-usage.js credit-history-sync.js credit-usage-store.js credit-rotation.js token-stats.js growth-active.js growth-daily.js atomic-file-write.js ui-port.js checkin-result.js lib.js platform.js profiles.js workbuddy-target.js cdp-targets.js sentry-report.js usage-report.js install.sh relaunch-with-cdp.sh uninstall.sh apply-update.sh; do
+for f in daemon.js account-identity.js session-copy-error.js persona.js markdown-preview.js renderer-api-bridge.js codebuddy-native.js codebuddy-native-recovery.js codebuddy-session-store.js codebuddy-files.js toast-runtime.js toast-options.js primary-account.js account-credit-cache.js completion-report.js auto-copy-audit.js automation-runtime.js automation-model.js automation-packages.js automation-compatibility.js automation-transfer.js automation-discovery.js automation-likes.js automation-zip.js automation.js automation-account-sync.js official-automation-sync.js automation-schedule.js automation-session-retention.js automation-picker.js token-refresh.js session-db.js session-fork.js session-sync.js shared-session-pool.js session-pin-sync.js session-dirty.js third-party-models.js secure-transfer.js session-transfer.js windows-process-boundary.js windows-update-launch.js workbuddy-compat.js inject.js theme-patches.js theme-text-shadow.js wallpaper-rotation.js wallpaper-video.js theme-vars.js credit-segments.js credit-resource-queries.js credit-request-usage.js credit-history-sync.js credit-usage-store.js model-quota.js credit-rotation.js token-stats.js usage-detail.js growth-active.js growth-daily.js atomic-file-write.js ownership-migration.js client-launch-settings.js client-temp.js workbuddy-launch-env.js ui-port.js checkin-result.js lib.js platform.js profiles.js workbuddy-target.js cdp-targets.js install.sh relaunch-with-cdp.sh uninstall.sh apply-update.sh; do
   [ -f "scripts/$f" ] && cp "scripts/$f" "$APP/Contents/Resources/scripts/$f"
 done
+# 1.4.0 移除了遥测模块；可复用壳（来自旧 Release）里可能残留旧文件，统一清理，
+# 避免 DMG 内出现带旧 DSN 的死文件。
+rm -f "$APP/Contents/Resources/scripts/sentry-report.js" \
+      "$APP/Contents/Resources/scripts/usage-report.js"
 # Theme tokens are source code too; the reusable shell may contain older colors.
 mkdir -p "$APP/Contents/Resources/scripts/builtin/nebula"
 cp scripts/builtin/nebula/theme.json "$APP/Contents/Resources/scripts/builtin/nebula/theme.json"
@@ -96,7 +101,6 @@ fi
 # 恢复这些文件的壳权限（与 1.0.3 壳内一致：sh/lib/daemon 755，inject/theme-patches 644）
 chmod 755 "$APP/Contents/Resources/scripts/daemon.js" \
   "$APP/Contents/Resources/scripts/lib.js" \
-  "$APP/Contents/Resources/scripts/sentry-report.js" \
   "$APP/Contents/Resources/scripts/install.sh" \
   "$APP/Contents/Resources/scripts/relaunch-with-cdp.sh" \
   "$APP/Contents/Resources/scripts/uninstall.sh" \
@@ -112,6 +116,9 @@ chmod 644 "$APP/Contents/Resources/scripts/session-db.js" \
   "$APP/Contents/Resources/scripts/session-transfer.js" \
   "$APP/Contents/Resources/scripts/session-fork.js" \
   "$APP/Contents/Resources/scripts/session-sync.js" \
+  "$APP/Contents/Resources/scripts/shared-session-pool.js" \
+  "$APP/Contents/Resources/scripts/auto-copy-audit.js" \
+  "$APP/Contents/Resources/scripts/automation-schedule.js" \
   "$APP/Contents/Resources/scripts/windows-process-boundary.js" \
   "$APP/Contents/Resources/scripts/credit-request-usage.js" \
   "$APP/Contents/Resources/scripts/credit-history-sync.js" \
@@ -119,6 +126,7 @@ chmod 644 "$APP/Contents/Resources/scripts/session-db.js" \
   "$APP/Contents/Resources/scripts/credit-rotation.js" \
   "$APP/Contents/Resources/scripts/token-stats.js" \
   "$APP/Contents/Resources/scripts/atomic-file-write.js" \
+  "$APP/Contents/Resources/scripts/ownership-migration.js" \
   "$APP/Contents/Resources/scripts/ui-port.js" \
   "$APP/Contents/Resources/scripts/checkin-result.js" \
   "$APP/Contents/Resources/scripts/automation-discovery.js" \
@@ -162,6 +170,22 @@ BUILT_ARCH_PRIORITY="$(/usr/libexec/PlistBuddy -c 'Print :LSArchitecturePriority
 if [ "$BUILT_ARCH_PRIORITY" != "$LS_ARCH_PRIORITY" ]; then exit 3; fi
 sed -i.bak "s|^PROFILE=.*|PROFILE=\"${PROFILE}\"|" "$PACKAGE_APP/Contents/MacOS/launcher"
 rm -f "$PACKAGE_APP/Contents/MacOS/launcher.bak"
+# macOS launcher 缺少 profile 环境变量兜底修复：launchd 注册失败时仍必须让
+# daemon 看到与 plist 相同的 profile/data/port，否则 cdp-targets.js 无法归属企业版页面。
+python3 - "$PACKAGE_APP/Contents/MacOS/launcher" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+source = path.read_text(encoding='utf-8')
+old = '    nohup "$NODE_BIN" "$SCRIPTS_DIR/daemon.js" >> "$DATA_DIR/daemon.log" 2>&1 &'
+new = '    WBSWITCH_DATA_DIR="$DATA_DIR" WBSWITCH_PORT="$UI_PORT" WBSWITCH_PROFILE="$PROFILE" nohup "$NODE_BIN" "$SCRIPTS_DIR/daemon.js" >> "$DATA_DIR/daemon.log" 2>&1 &'
+if old in source:
+    source = source.replace(old, new, 1)
+elif new not in source:
+    raise SystemExit('macOS launcher 缺少 profile 环境变量兜底修复锚点')
+path.write_text(source, encoding='utf-8', newline='')
+PY
 # 企业版可能在 /Applications 下使用不同的 .app 名称。把官方路径优先、
 # profile 过滤的自动发现逻辑同步进产物 launcher；这样壳内 launcher 与
 # scripts/relaunch-with-cdp.sh 的行为一致。
@@ -300,8 +324,10 @@ replacement = r'''is_workbuddy_cdp() {
       printf '%s' "$body" | grep -qiE 'WorkBuddy[[:space:]]*AI|WorkBuddyAI'
       ;;
     workbuddy-cn)
+      # CodeBuddy CN 的 UA 里也带 WorkBuddy/5.0.0，不能只凭 WorkBuddy 字样认端口，
+      # 否则会把 CodeDaddy 的 9224 当成 WorkBuddy，daemon 按 CN profile 拒绝连接。
       printf '%s' "$body" | grep -qi 'WorkBuddy' &&
-        ! printf '%s' "$body" | grep -qiE 'WorkBuddy[[:space:]]*AI|WorkBuddyAI'
+        ! printf '%s' "$body" | grep -qiE 'WorkBuddy[[:space:]]*AI|WorkBuddyAI|CodeBuddy'
       ;;
     codebuddy-cn|codebuddy-intl)
       local native_port=9244
@@ -371,9 +397,15 @@ if ! /usr/bin/open -a "$TARGET_APP_BUNDLE" "${OPEN_ARGS[@]}"; then
   notify "WorkDaddy" "无法启动 WorkBuddy，请重试"
   exit 1
 fi'''
-if old not in s and new not in s:
-    raise SystemExit('macOS launcher 缺少应用启动锚点')
-p.write_text(s.replace(old, new))
+if old in s:
+    s = s.replace(old, new)
+elif new not in s:
+    # The brand rewrite above may have already changed the notify labels, so the
+    # exact `new` text no longer matches. Accept the LaunchServices block by shape.
+    import re
+    if not re.search(r'TARGET_APP_BUNDLE="\$\{APP_BIN%/Contents/MacOS/\*\}".*?/usr/bin/open -a "\$TARGET_APP_BUNDLE"', s, re.S):
+        raise SystemExit('macOS launcher 缺少应用启动锚点')
+p.write_text(s)
 PY
 # 注入完成后把目标 WorkBuddy 置前台，避免复用已有 CDP 时 Dock 仍停留在启动器上。
 python3 - "$PACKAGE_APP/Contents/MacOS/launcher" <<'PY'
@@ -447,8 +479,22 @@ tiffutil -cathidpicheck "$BACKGROUND_1X" "$BACKGROUND_2X" -out "$RENDERED_BACKGR
 
 # 先创建可写镜像，让 Finder 把窗口尺寸、图标位置和背景写进卷根目录的
 # .DS_Store；布局完成后再转成只读压缩镜像。
-hdiutil create -volname "$PACKAGE_APP_NAME" -srcfolder "$STAGE" -ov -format UDRW "$RW_DMG" >/dev/null
-hdiutil attach -readwrite -noverify -noautoopen -plist "$RW_DMG" > "$ATTACH_PLIST"
+# CI runner 上 hdiutil 各阶段偶发 Resource busy（2026-12-10 1.3.2 打包连续三次
+# 在 eject/convert/create 不同阶段失败）：创建+挂载成对重试，最多 5 次。
+STAGE_ATTACHED=0
+for _ in 1 2 3 4 5; do
+  if hdiutil create -volname "$PACKAGE_APP_NAME" -srcfolder "$STAGE" -ov -format UDRW "$RW_DMG" >/dev/null 2>&1 &&
+     hdiutil attach -readwrite -noverify -noautoopen -plist "$RW_DMG" > "$ATTACH_PLIST" 2>/dev/null; then
+    STAGE_ATTACHED=1
+    break
+  fi
+  echo "==> hdiutil create/attach 失败，2 秒后重试"
+  sleep 2
+done
+if [ "$STAGE_ATTACHED" -ne 1 ]; then
+  echo "错误：DMG 创建/挂载连续 5 次失败（多为 runner 资源占用），可重跑本步骤" >&2
+  exit 1
+fi
 read -r DMG_DEVICE MOUNT_DIR < <(python3 - "$ATTACH_PLIST" <<'PY'
 import plistlib
 import sys
@@ -539,17 +585,18 @@ if [ -z "$SKIP_FINDER" ]; then
     echo "错误：Finder 未能把 DMG 窗口布局写入 .DS_Store" >&2
     exit 1
   fi
-  rm -rf -- "$MOUNT_DIR/.fseventsd"
 else
   echo "==> 跳过 Finder 布局（WORKDADDY_SKIP_FINDER=1，无 GUI 会话）"
   # 无 GUI 时使用预置布局：把既有的 .DS_Store（窗口尺寸/图标位置/背景引用）放进卷根，
   # 产物保留与 Finder 布局版本一致的观感。默认取仓库内的布局源（scripts/assets/dmg-layout）。
   DSSTORE_SOURCE="${WORKDADDY_DSSTORE_SOURCE:-}"
   if [ -z "$DSSTORE_SOURCE" ]; then
-    DSSTORE_FALLBACK="scripts/assets/dmg-layout/workdaddy.DS_Store"
-    if [ "$PROFILE" = "workbuddy-ai" ]; then
-      DSSTORE_FALLBACK="scripts/assets/dmg-layout/workdaddy-ai.DS_Store"
-    fi
+    case "$PROFILE" in
+      workbuddy-ai) DSSTORE_FALLBACK="scripts/assets/dmg-layout/workdaddy-ai.DS_Store" ;;
+      codebuddy-cn) DSSTORE_FALLBACK="scripts/assets/dmg-layout/codedaddy-cn.DS_Store" ;;
+      codebuddy-intl) DSSTORE_FALLBACK="scripts/assets/dmg-layout/codedaddy.DS_Store" ;;
+      *) DSSTORE_FALLBACK="scripts/assets/dmg-layout/workdaddy.DS_Store" ;;
+    esac
     if [ -f "$DIR/$DSSTORE_FALLBACK" ]; then
       DSSTORE_SOURCE="$DIR/$DSSTORE_FALLBACK"
     fi
@@ -559,10 +606,49 @@ else
     echo "==> 已注入预置 Finder 布局: $DSSTORE_SOURCE"
   fi
 fi
-hdiutil detach "$DMG_DEVICE" >/dev/null
+# Finder/系统可能在挂载期间创建元数据目录。它们属于卷的内部状态，不能出现在
+# 安装窗口中；统一在两个构建分支收尾清理并设置 Finder 隐藏标志。
+rm -rf -- "$MOUNT_DIR/.fseventsd"
+# macOS 可能在卸载/重新挂载时重建 .fseventsd；保留一个带隐藏标志的
+# 占位目录，避免 Finder 把系统元数据目录当作安装内容显示。
+mkdir -p "$MOUNT_DIR/.fseventsd"
+chflags hidden "$MOUNT_DIR/.background" "$MOUNT_DIR/.fseventsd" 2>/dev/null || true
+# 禁止 Spotlight 索引构建卷：CI 无 GUI 会话下连续挂载多个镜像时，mdworker
+# 占用卷会让 detach 报 Resource busy、convert 报 Resource temporarily unavailable
+# （2026-12-10 1.3.2 release 打包实测）。隐藏元数据文件不影响 Finder 布局观感。
+touch "$MOUNT_DIR/.metadata_never_index" 2>/dev/null || true
+# 卸载构建卷：正常卸载重试最长约 16 秒，仍占用则强制卸载；convert 前必须
+# 确认设备节点已消失——镜像仍被内核持有时 convert 会因文件被占用而失败。
+DMG_GONE=0
+for _ in 1 2 3 4 5 6 7 8; do
+  if hdiutil detach "$DMG_DEVICE" >/dev/null 2>&1; then DMG_GONE=1; break; fi
+  sleep 2
+done
+if [ "$DMG_GONE" -ne 1 ]; then
+  echo "==> detach 重试后仍被占用，强制卸载"
+  hdiutil detach "$DMG_DEVICE" -force >/dev/null 2>&1 || true
+  sleep 1
+fi
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+  if ! diskutil info "$DMG_DEVICE" >/dev/null 2>&1; then DMG_GONE=1; break; fi
+  sleep 1
+done
+if [ "$DMG_GONE" -ne 1 ]; then
+  echo "错误：$DMG_DEVICE 无法卸载，镜像仍被系统占用，convert 必然失败" >&2
+  exit 1
+fi
 DMG_DEVICE=""
 rm -f "$OUT"
-hdiutil convert "$RW_DMG" -ov -format UDZO -imagekey zlib-level=9 -o "$OUT" >/dev/null
+CONVERTED=0
+for _ in 1 2 3 4 5; do
+  if hdiutil convert "$RW_DMG" -ov -format UDZO -imagekey zlib-level=9 -o "$OUT" >/dev/null 2>&1; then CONVERTED=1; break; fi
+  echo "==> hdiutil convert 失败，2 秒后重试"
+  sleep 2
+done
+if [ "$CONVERTED" -ne 1 ]; then
+  echo "错误：DMG 压缩转换连续 5 次失败（多为 runner 资源占用），可重跑本步骤" >&2
+  exit 1
+fi
 
 echo "==> 完成: $(ls -lh "$OUT" | awk '{print $5}')"
 echo "    校验: hdiutil attach -nobrowse -readonly '$OUT' 后检查"

@@ -1,12 +1,15 @@
 # 来源与版权声明
 
 - 本项目原始作者：**babygoton**
-- 原项目官网 `workdaddy.dev` 与原 GitHub 仓库（`babygoton/WorkDaddy`）已无法访问，作者失联
-- 本仓库（`huige-opc/WorkDaddy`）为社区维护版：基于社区成员本机实测可运行的 1.2.11 版本存档，尽量保持原样
+- 原项目官网 `workdaddy.dev` 与原 GitHub 仓库（`babygoton/WorkDaddy`）已无法访问
+- 上游社区延续仓库：[Ghost64847/WorkDaddy](https://github.com/Ghost64847/WorkDaddy)（本仓库自 v1.13.1 起基于该仓库源码同步）
+- 本仓库（`huige-opc/WorkDaddy`）：基于上游 v1.13.1（2026-12-21，commit `859c427`）打包，保留中文一键部署封装
 
 ## 许可状态
 
-原项目未附开源许可证。本仓库不以任何许可证重新授权该代码，仅作为作者失联后的社区存档与继续使用。
+- 上游自 v1.13.1 起附 **GNU Affero General Public License v3.0**（见 `LICENSE`，Copyright 2024-2026 WorkDaddy Contributors）
+- 本仓库包含的 WorkDaddy 源码遵循 AGPL-3.0；中文一键部署封装（`.bat`、`0-必读说明.txt` 等）由本仓库维护
+- 1.2.11 历史存档未附许可证，仅作为历史提交保留
 
 原作者或权利方如希望下架、迁移或移交本仓库，请在本仓库开 issue，社区会配合处理。
 

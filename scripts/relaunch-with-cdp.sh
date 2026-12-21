@@ -93,20 +93,6 @@ CDP_PORT_FILE="$DATA_DIR/cdp-port.json"
 
 # 统一使用的 node 路径（优先系统 PATH，兜底用 managed runtime）
 NODE_BIN="$(command -v node || echo /Users/h/.workbuddy/binaries/node/versions/22.22.2/bin/node)"
-REPORTER="$DIR/scripts/sentry-report.js"
-report_relaunch_failure() {
-  local code="$1"
-  if [ -f "$REPORTER" ] && [ -x "$NODE_BIN" ]; then
-    "$NODE_BIN" "$REPORTER" --stage macos-relaunch --message "relaunch-with-cdp.sh 失败 (exit=${code})" --extra-json "{\"exitCode\":${code}}" >/dev/null 2>&1 || true
-  fi
-}
-on_relaunch_exit() {
-  local code="$?"
-  if [ "$code" -ne 0 ]; then report_relaunch_failure "$code"; fi
-  return "$code"
-}
-trap on_relaunch_exit EXIT
-
 valid_port() { [ "${1:-0}" -ge 1024 ] 2>/dev/null && [ "${1:-0}" -le 65535 ] 2>/dev/null; }
 port_in_use() {
   if command -v nc >/dev/null 2>&1; then nc -z -w 1 127.0.0.1 "$1" >/dev/null 2>&1; else curl -s --max-time 1 "http://127.0.0.1:$1/" >/dev/null 2>&1; fi
@@ -159,6 +145,23 @@ if [ -f "$DIR/scripts/workbuddy-target.js" ]; then
   if [ -n "$TARGET_BIN" ]; then
     APP_BIN="$TARGET_BIN"
     APP_NAME="$(basename "$(dirname "$(dirname "$(dirname "$APP_BIN")")")" .app)"
+  fi
+fi
+
+# 单个企业客户端自动发现时也要持久化目标；否则启动路径虽然指向企业
+# .app，daemon 仍会按官方 profile 读取 workbuddy-desktop.info。
+if [ -z "${TARGET_BIN:-}" ] && [ -n "$APP_BIN" ]; then
+  official_name="WorkBuddy"
+  [ "$PROFILE" = workbuddy-ai ] && official_name="WorkBuddy AI"
+  if [ "$APP_NAME" != "$official_name" ]; then
+    if ! "$NODE_BIN" "$DIR/scripts/workbuddy-target.js" --configure --platform darwin \
+        --profile="$PROFILE" --binary="$APP_BIN" --data-dir="$DATA_DIR" >/dev/null 2>"$TARGET_ERR"; then
+      echo "错误：无法保存自动发现的 WorkBuddy 客户端: $(tr '\n' ' ' <"$TARGET_ERR")"
+      rm -f "$TARGET_ERR"
+      exit 1
+    fi
+    rm -f "$TARGET_ERR"
+    TARGET_BIN="$APP_BIN"
   fi
 fi
 

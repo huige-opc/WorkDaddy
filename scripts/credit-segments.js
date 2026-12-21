@@ -51,6 +51,33 @@ const LABEL_FIELDS = [
   'RuleName',
   'Description',
 ];
+// Official WorkBuddy resolves CapacityType === 4 resources from the current
+// slice only; the package-level CycleCapacityRemainPrecise carries the whole
+// cycle total (for example 15,000) and overstates an account with 2,100 left.
+const SLICE_CAPACITY_TYPE = 4;
+const SLICE_REMAINING_FIELDS = ['SlicePeriodCapacityRemainPrecise', 'SlicePeriodCapacityRemain'];
+
+function isSliceCapacityResource(account) {
+  return Number(account && account.CapacityType) === SLICE_CAPACITY_TYPE;
+}
+
+function currentSliceDetail(account) {
+  if (!isSliceCapacityResource(account)) return null;
+  const details = Array.isArray(account.SlicePeriodUsageDetails) ? account.SlicePeriodUsageDetails : [];
+  return details.length && details[0] && typeof details[0] === 'object' ? details[0] : null;
+}
+
+function resolveAccountCreditRemaining(account) {
+  if (!account || typeof account !== 'object') return null;
+  if (isSliceCapacityResource(account)) {
+    const detail = currentSliceDetail(account);
+    if (detail) {
+      const remaining = firstNumber(detail, SLICE_REMAINING_FIELDS);
+      return remaining === null ? 0 : remaining;
+    }
+  }
+  return firstNumber(account, REMAINING_FIELDS);
+}
 
 function firstNumber(value, fields) {
   for (const field of fields) {
@@ -109,11 +136,15 @@ function firstText(value, fields) {
 function extractCreditSegments(accounts, source) {
   return (Array.isArray(accounts) ? accounts : [])
     .flatMap((account) => {
+      const slice = isSliceCapacityResource(account);
       const details = Array.isArray(account && account.SlicePeriodUsageDetails) && account.SlicePeriodUsageDetails.length
-        ? account.SlicePeriodUsageDetails.map((detail) => Object.assign({}, account, detail))
-        : [account];
-      return details.map((item) => {
-        const remaining = firstNumber(item, REMAINING_FIELDS);
+        ? (slice ? account.SlicePeriodUsageDetails.slice(0, 1) : account.SlicePeriodUsageDetails)
+        : [null];
+      return details.map((detail) => {
+        const item = detail && typeof detail === 'object' ? Object.assign({}, account, detail) : account;
+        const remaining = slice && detail && typeof detail === 'object'
+          ? firstNumber(detail, SLICE_REMAINING_FIELDS)
+          : firstNumber(item, REMAINING_FIELDS);
         if (remaining === null || remaining <= 0) return null;
         const total = firstNumber(item, TOTAL_FIELDS);
         return {
@@ -213,4 +244,38 @@ function parseEnterpriseUsage(payload, source) {
   };
 }
 
-module.exports = { extractCreditSegments, sortCreditSegments, mergeCreditSegments, parseEnterpriseUsage, ENTERPRISE_EDITIONS };
+
+// 官方个人中心当前套餐用量同源接口：POST /billing/meter/get-user-resource-summary。
+// 官方 billing()/getCurrentPlan() 用这里返回的 Packages CycleRemainCapacity 汇总可用积分，
+// 因此对“体验版资源点包”等仅资源明细里出现、官方不计入可用余额的权益，以该汇总为准。
+function parseCreditResourceSummary(payload) {
+  if (!payload || typeof payload !== 'object') return null;
+  let data = payload;
+  if (payload.data && typeof payload.data === 'object') {
+    data = payload.data.data && typeof payload.data.data === 'object' && !Array.isArray(payload.data.data)
+      ? payload.data.data
+      : payload.data;
+  }
+  const packages = Array.isArray(data.Packages) ? data.Packages
+    : (Array.isArray(data.packages) ? data.packages : null);
+  if (!packages) return null;
+  let credits = 0;
+  const packageCodes = new Set();
+  for (const pkg of packages) {
+    if (!pkg || typeof pkg !== 'object') continue;
+    const code = String(pkg.PackageCode ?? pkg.packageCode ?? '').trim();
+    if (code) packageCodes.add(code);
+    const remaining = Number(pkg.CycleRemainCapacity ?? pkg.cycleRemainCapacity ?? pkg.cycleRemain ?? 0);
+    if (Number.isFinite(remaining) && remaining > 0) credits += remaining;
+  }
+  return {
+    credits: parseFloat(credits.toFixed(2)),
+    packageCodes: Array.from(packageCodes),
+    packageCount: packages.length,
+    subscriptionPackageCode: String(data.SubscriptionPackageCode ?? data.subscriptionPackageCode ?? ''),
+    subscriptionPackageName: String(data.SubscriptionPackageName ?? data.subscriptionPackageName ?? ''),
+    isPaidUser: data.IsPaidUser === true || data.isPaidUser === true,
+  };
+}
+
+module.exports = { extractCreditSegments, sortCreditSegments, mergeCreditSegments, parseEnterpriseUsage, parseCreditResourceSummary, resolveAccountCreditRemaining, ENTERPRISE_EDITIONS };

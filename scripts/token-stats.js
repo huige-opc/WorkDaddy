@@ -11,6 +11,9 @@ const TOKEN_FIELDS = {
   cacheWrite: ['cache_write_input_tokens', 'cacheWriteInputTokens', 'cache_creation_input_tokens', 'cache_write_tokens', 'prompt_cache_write_tokens', 'cacheWriteTokens', 'cachedWriteTokens'],
 };
 
+// 快速预筛：不含任何 token 用量字段名的行不可能产出用量记录，跳过昂贵的 JSON.parse。
+const USAGE_FIELD_HINT = new RegExp('"(?:' + Array.from(new Set(Object.values(TOKEN_FIELDS).flat())).join('|') + ')"\\s*:');
+
 function numberField(value, fields) {
   for (const field of fields) {
     const number = Number(value && value[field]);
@@ -111,6 +114,29 @@ function walkJsonl(root, maxFiles = 5000) {
   return out;
 }
 
+// 默认扫描 root/projects 下的原生 JSONL。旧版 CodeBuddy 的请求日志在扩展
+// history 树里，位置在 dataRoot 之外，walkJsonl 覆盖不到；extraFiles 让这类
+// 「额外来源」并入同一次扫描，而不再用一个 files 数组把默认扫描整个替换掉
+// （那会让 5.x 的原生 JSONL 永远不参与统计）。
+function scanFileList(root, options = {}) {
+  // skipFile 让调用方按会话归属排除文件（CN 与国际版 CodeBuddy 共用同一数据根，
+  // 旧 history 树按 owner 目录排除，原生转录只能按文件粒度排除）。
+  const skip = typeof options.skipFile === 'function' ? options.skipFile : null;
+  const keep = (file) => !skip || !skip(file);
+  const base = (Array.isArray(options.files) ? options.files : walkJsonl(root, options.maxFiles || 5000)).filter(keep);
+  const extra = (Array.isArray(options.extraFiles) ? options.extraFiles : []).filter(keep);
+  if (!extra.length) return base;
+  const seen = new Set(base.map((file) => path.resolve(file)));
+  const merged = base.slice();
+  for (const file of extra) {
+    const key = path.resolve(file);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(file);
+  }
+  return merged;
+}
+
 function dayString(timestamp) {
   const date = new Date(timestamp);
   return Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 10) : null;
@@ -160,7 +186,7 @@ function parseRecords(root, options = {}) {
   const now = Number(options.now) || Date.now();
   const lowerBound = Number.isFinite(options.lowerBound) ? options.lowerBound : now - MAX_CACHE_DAYS * DAY_MS;
   const upperBound = Number.isFinite(options.upperBound) ? options.upperBound : now + 60 * 1000;
-  const files = Array.isArray(options.files) ? options.files : walkJsonl(root, options.maxFiles || 5000);
+  const files = scanFileList(root, options);
   const records = [];
   let parseErrors = 0;
   let parsedLines = 0;
@@ -178,10 +204,26 @@ function parseRecords(root, options = {}) {
     try { text = fs.readFileSync(file, 'utf8'); } catch (_) { continue; }
     const occurrences = new Map();
     let lines;
-    try { lines = options.readRecords ? options.readRecords(text).map(record => JSON.stringify(record)) : text.split(/\r?\n/); }
+    // readRecords 需要按文件类型分派：旧树是单个 index.json（对象），
+    // 5.x 原生转录是逐行 JSONL。允许返回字符串或对象，便于混合来源共存。
+    try {
+      lines = typeof options.readRecords === 'function'
+        ? options.readRecords(text, file).map(record => (typeof record === 'string' ? record : JSON.stringify(record)))
+        : text.split(/\r?\n/);
+    }
     catch (_) { parseErrors++; parseErrorFiles.add(relative); continue; }
     for (const line of lines) {
       if (!line.trim()) continue;
+      if (!USAGE_FIELD_HINT.test(line)) {
+        // 快速跳过不含用量字段的行，同时保持原有 parseErrors 统计口径。
+        const candidate = options.legacyParseErrors
+          ? /^\s*[\[{]/.test(line)
+          : /^\s*\{/.test(line) && /"(?:usage|input_tokens|output_tokens|model)"/i.test(line);
+        if (candidate) {
+          try { JSON.parse(line); } catch (_) { parseErrors++; parseErrorFiles.add(relative); }
+        }
+        continue;
+      }
       let record;
       try { record = JSON.parse(line); } catch (_) {
         // Only object-like lines are likely structured records. WorkBuddy may
@@ -274,11 +316,20 @@ function cacheFile(root, options = {}) {
   return options.cacheFile || path.join(root, '.workdaddy-token-stats-cache.json');
 }
 
+// 缓存文件可达数百 MB：按 mtime/size 记住最近一次解析结果，避免每次请求都同步
+// 重读并 JSON.parse 整个缓存（期间阻塞 daemon 事件循环）。
+let statsCacheMemo = { file: '', mtimeMs: 0, size: 0, value: null };
+
 function readCache(file) {
   try {
+    const st = fs.statSync(file);
+    if (statsCacheMemo.file === file && statsCacheMemo.mtimeMs === st.mtimeMs && statsCacheMemo.size === st.size && statsCacheMemo.value) {
+      return statsCacheMemo.value;
+    }
     const value = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (!value || value.version !== CACHE_VERSION || !Array.isArray(value.historicalBuckets) || !value.todayFiles || typeof value.todayFiles !== 'object') return null;
     if (Object.values(value.todayFiles).some(item => !item || !Array.isArray(item.entries))) return null;
+    statsCacheMemo = { file, mtimeMs: st.mtimeMs, size: st.size, value };
     return value;
   } catch (_) { return null; }
 }
@@ -299,6 +350,10 @@ function writeCache(file, payload) {
     const tmp = file + '.tmp';
     fs.writeFileSync(tmp, JSON.stringify(payload), { mode: 0o600 });
     fs.renameSync(tmp, file);
+    try {
+      const st = fs.statSync(file);
+      statsCacheMemo = { file, mtimeMs: st.mtimeMs, size: st.size, value: payload };
+    } catch (_) {}
     return true;
   } catch (_) { return false; /* cache failure must not break statistics */ }
 }
@@ -439,8 +494,12 @@ function scanTokenStatsCached(root, options = {}) {
   const file = cacheFile(root, options);
   const cache = readCache(file);
   const hadValidCache = usableCache(cache, now);
-  const currentFiles = Array.isArray(options.files) ? options.files : walkJsonl(root, options.maxFiles || 5000);
+  const currentFiles = scanFileList(root, options);
   const todayFiles = {};
+  // A scan that reuses every cached file changes nothing on disk, so rewriting
+  // the (often multi-megabyte) cache only costs time. Skip it then: the cutoff
+  // may stay older than today's, which is still within the retained range.
+  let changed = !hadValidCache;
   let parsedLines = 0, parseErrors = 0;
   const parseErrorFiles = new Set();
   for (const currentFile of currentFiles) {
@@ -456,6 +515,7 @@ function scanTokenStatsCached(root, options = {}) {
         files: [currentFile] });
       item = { mtimeMs: stat.mtimeMs, size: stat.size, entries: parsed.records,
         parsedLines: parsed.parsedLines, parseErrors: parsed.parseErrors, parseErrorFiles: parsed.parseErrorFiles };
+      changed = true;
     }
     item.entries = item.entries.filter(entry => entry.timestamp >= cutoff);
     todayFiles[relative] = item;
@@ -463,15 +523,142 @@ function scanTokenStatsCached(root, options = {}) {
     parseErrors += item.parseErrors || 0;
     for (const errorFile of item.parseErrorFiles || []) parseErrorFiles.add(errorFile);
   }
+  if (hadValidCache) {
+    // A file may also appear or disappear while the scan runs.
+    const previousKeys = Object.keys(cache.todayFiles);
+    if (previousKeys.length !== Object.keys(todayFiles).length ||
+        previousKeys.some((key) => !todayFiles[key])) changed = true;
+  }
   const records = Object.values(todayFiles).flatMap(item => item.entries);
   const buckets = aggregateBuckets(distinctRecords(records, options));
-  const cacheReady = writeCache(file, { version: CACHE_VERSION, generatedAt: now, cutoff,
-    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-    historicalBuckets: [], todayFiles });
+  const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const cacheReady = !changed && cache.cutoff === cutoff && cache.timezone === timezone
+    ? true : writeCache(file, { version: CACHE_VERSION, generatedAt: now, cutoff,
+      timezone, historicalBuckets: [], todayFiles });
   const stats = aggregateCachedBuckets(buckets, { ...options, now });
   return { ...stats, files: currentFiles.length, parsedLines, parseErrors,
     parseErrorFiles: Array.from(parseErrorFiles), cached: hadValidCache, cacheHit: hadValidCache,
     cacheReady, cacheGeneratedAt: hadValidCache ? cache.generatedAt : now };
+}
+
+function allJsonlFiles(root, maxFiles = 5000) {
+  const out = [];
+  function walk(dir) {
+    if (out.length >= maxFiles) return;
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
+    for (const entry of entries) {
+      if (out.length >= maxFiles) return;
+      if (entry.name.startsWith('.')) continue;
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (entry.isFile() && entry.name.endsWith('.jsonl')) out.push(full);
+    }
+  }
+  const projects = path.join(root, 'projects');
+  walk(fs.existsSync(projects) ? projects : root);
+  return out;
+}
+
+function subagentParent(relativePath) {
+  const rel = String(relativePath || '').split(path.sep).join('/');
+  const match = /^projects\/[^/]+\/([^/]+)\/subagents\/[^/]+\.jsonl$/.exec(rel);
+  return match ? match[1] : '';
+}
+
+// 任意毫秒时间窗的模型维度 token 消耗：额度反推按「触发限额前 24 小时」和
+// 本账号周期窗口精确取区间（含缓存未命中输入 + 输出 + 缓存写入，计入子智能体）。
+// 按文件缓存解析出的用量记录（仅 usage 元数据，不含消息正文）。窗口查询会按 mtime
+// 跳过窗口起点之前就不再写入的文件；同一文件未变化时复用解析结果，避免每次打开
+// 面板都对几十 GB 的转录做同步全量 JSON.parse，阻塞 daemon 事件循环。
+const windowParseCache = new Map();
+const WINDOW_PARSE_CACHE_LIMIT = 6000;
+const WINDOW_MTIME_SLACK_MS = 10 * 60 * 1000;
+
+function parseWindowFileRecords(root, file, options, now) {
+  let stat;
+  try { stat = fs.statSync(file); } catch (_) { return null; }
+  const cacheable = typeof options.readRecords !== 'function';
+  const cached = cacheable ? windowParseCache.get(file) : null;
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    windowParseCache.delete(file);
+    windowParseCache.set(file, cached);
+    return cached.records;
+  }
+  const parsed = parseRecords(root, {
+    ...options,
+    now,
+    lowerBound: 0,
+    upperBound: Number.MAX_SAFE_INTEGER,
+    files: [file],
+    sourceSession: (f) => subagentParent(path.relative(root, f)) || path.posix.basename(String(f || '').split(path.sep).join('/'), '.jsonl'),
+  });
+  const records = parsed.records;
+  if (cacheable) {
+    if (windowParseCache.size >= WINDOW_PARSE_CACHE_LIMIT) {
+      windowParseCache.delete(windowParseCache.keys().next().value);
+    }
+    windowParseCache.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, records });
+  }
+  return records;
+}
+
+function scanTokenWindow(root, options = {}) {
+  const from = Number(options.from);
+  const to = Number(options.to);
+  if (!Number.isFinite(from) || !Number.isFinite(to) || to <= from) {
+    return { models: [], total: 0, totals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, calls: 0 } };
+  }
+  const now = Number(options.now) || Date.now();
+  const allFiles = Array.isArray(options.files) ? options.files : allJsonlFiles(root, options.maxFiles || 5000);
+  // 文件最后写入时间早于窗口起点的，不可能含窗口内的记录：跳过整文件读取。
+  const files = allFiles.filter((file) => {
+    try { return fs.statSync(file).mtimeMs >= from - WINDOW_MTIME_SLACK_MS; } catch (_) { return false; }
+  });
+  const records = [];
+  for (const file of files) {
+    const list = parseWindowFileRecords(root, file, options, now);
+    if (!list || !list.length) continue;
+    for (const item of list) records.push(item);
+  }
+  for (const entry of records) {
+    const parent = subagentParent(entry.file);
+    if (parent) {
+      entry.sourceSession = parent;
+      entry.account = '';
+    }
+  }
+  const inWindow = records.filter((record) => record.timestamp >= from && record.timestamp < to);
+  const deduped = distinctRecords(inWindow, options);
+  const accountFilter = String(options.account || '').trim();
+  const byModel = new Map();
+  const totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, calls: 0 };
+  for (const record of deduped) {
+    if (accountFilter && record.account !== accountFilter) continue;
+    const total = tokenTotal(record.input, record.output, record.cacheWrite);
+    if (!(total > 0)) continue;
+    totals.input += Number(record.input) || 0;
+    totals.output += Number(record.output) || 0;
+    totals.cacheRead += Number(record.cacheRead) || 0;
+    totals.cacheWrite += Number(record.cacheWrite) || 0;
+    totals.total += total;
+    totals.calls += 1;
+    const model = String(record.model || '');
+    if (!model) continue;
+    const row = byModel.get(model) || { model, input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, calls: 0 };
+    row.input += Number(record.input) || 0;
+    row.output += Number(record.output) || 0;
+    row.cacheRead += Number(record.cacheRead) || 0;
+    row.cacheWrite += Number(record.cacheWrite) || 0;
+    row.total += total;
+    row.calls += 1;
+    byModel.set(model, row);
+  }
+  return {
+    models: Array.from(byModel.values()).sort((a, b) => b.total - a.total),
+    total: totals.total,
+    totals,
+  };
 }
 
 function scanTokenStats(root, options = {}) {
@@ -483,4 +670,4 @@ function scanTokenStats(root, options = {}) {
   return { ...stats, files: parsed.files, parsedLines: parsed.parsedLines, parseErrors: parsed.parseErrors };
 }
 
-module.exports = { tokenStatsCacheReady, scanTokenStats, scanTokenStatsCached, findUsage, walkJsonl, dateBounds };
+module.exports = { tokenStatsCacheReady, scanTokenStats, scanTokenStatsCached, scanTokenWindow, findUsage, walkJsonl, scanFileList, dateBounds };

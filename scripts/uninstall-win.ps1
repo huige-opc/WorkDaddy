@@ -5,7 +5,7 @@ param(
   [switch]$RemoveData,
   [switch]$SkipAppRemoval,
   [string]$AppDir = '',
-  [string]$Profile = 'workbuddy-cn'
+  [string]$Profile = '__WBS_DEFAULT_PROFILE__'
 )
 
 try {

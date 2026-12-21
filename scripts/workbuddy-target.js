@@ -8,9 +8,113 @@ const plat = require('./platform.js');
 
 const TARGET_FILE = 'workbuddy-target.json';
 const CUSTOM_PROFILES = new Set(['workbuddy-cn', 'workbuddy-ai']);
+// 5.12+ 官方客户端把 Electron 主程序放在 versions\<ver>\ 下，可执行名带 -app 后缀；
+// 顶层启动器只是入口。二者都属于 official，不能因为 -app 后缀被当成企业版客户端。
+const OFFICIAL_WINDOWS_MAIN_NAMES = {
+  'workbuddy-cn': ['workbuddy.exe', 'workbuddy-app.exe'],
+  'workbuddy-ai': ['workbuddyai.exe', 'workbuddyai-app.exe'],
+};
+const OFFICIAL_WINDOWS_APP_NAMES = {
+  'workbuddy-cn': 'WorkBuddy-app.exe',
+  'workbuddy-ai': 'WorkBuddyAI-app.exe',
+};
+const OFFICIAL_WINDOWS_LAUNCHER_NAMES = {
+  'workbuddy-cn': 'WorkBuddy.exe',
+  'workbuddy-ai': 'WorkBuddyAI.exe',
+};
 
 function clean(value) {
   return typeof value === 'string' ? value.trim() : '';
+}
+
+function isOfficialWindowsMain(binary, profileId) {
+  const id = CUSTOM_PROFILES.has(clean(profileId)) ? clean(profileId) : 'workbuddy-cn';
+  const name = path.win32.basename(clean(binary)).toLowerCase();
+  return OFFICIAL_WINDOWS_MAIN_NAMES[id].includes(name);
+}
+
+// 5.12+ 官方客户端把真正的 Electron 主程序放在 <installRoot>\versions\<ver>\
+// 下，顶层 WorkBuddy.exe 只是不转发调试参数的启动器。安装/升级写出或遗留的
+// target 可能仍指向顶层启动器或旧版本的 versions 目录，读取与执行前统一解析到
+// 同一安装根目录下最新的 *-app.exe，避免找不到/关不掉新版本进程或起不了 CDP。
+function officialInstallRoot(binary, profileId) {
+  const id = CUSTOM_PROFILES.has(clean(profileId)) ? clean(profileId) : 'workbuddy-cn';
+  const cleaned = clean(binary);
+  if (!cleaned) return '';
+  const base = path.win32.basename(cleaned).toLowerCase();
+  const parent = path.win32.dirname(cleaned);
+  if (base === OFFICIAL_WINDOWS_LAUNCHER_NAMES[id].toLowerCase()) return parent;
+  if (base !== OFFICIAL_WINDOWS_APP_NAMES[id].toLowerCase()) return '';
+  const versionsDir = path.win32.dirname(parent);
+  if (path.win32.basename(versionsDir).toLowerCase() === 'versions') {
+    return path.win32.dirname(versionsDir);
+  }
+  return parent;
+}
+
+function compareVersionDirNames(left, right) {
+  const parse = (name) => (/^\d+(?:\.\d+){0,3}$/.test(name) ? name.split('.').map(Number) : null);
+  const leftParts = parse(left);
+  const rightParts = parse(right);
+  if (leftParts && rightParts) {
+    const length = Math.max(leftParts.length, rightParts.length);
+    for (let index = 0; index < length; index += 1) {
+      const diff = (leftParts[index] || 0) - (rightParts[index] || 0);
+      if (diff) return diff;
+    }
+    return 0;
+  }
+  if (leftParts) return 1;
+  if (rightParts) return -1;
+  return String(left).localeCompare(String(right), undefined, { numeric: true });
+}
+
+function resolveOfficialWindowsBinary(binary, profileId, options = {}) {
+  const platform = options.platform || 'win32';
+  const cleaned = clean(binary);
+  if (platform !== 'win32' || !cleaned) return { binary: cleaned, version: '' };
+  const id = CUSTOM_PROFILES.has(clean(profileId)) ? clean(profileId) : 'workbuddy-cn';
+  const root = officialInstallRoot(cleaned, id);
+  if (!root) return { binary: cleaned, version: '' };
+  const versionsDir = path.join(root, 'versions');
+  let entries;
+  try {
+    entries = fs.readdirSync(versionsDir, { withFileTypes: true });
+  } catch (_) {
+    return { binary: cleaned, version: '' };
+  }
+  const expectedName = OFFICIAL_WINDOWS_APP_NAMES[id].toLowerCase();
+  const dirs = entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name)
+    .sort((left, right) => compareVersionDirNames(right, left));
+  for (const dir of dirs) {
+    let children;
+    try {
+      children = fs.readdirSync(path.join(versionsDir, dir), { withFileTypes: true });
+    } catch (_) {
+      continue;
+    }
+    const match = children.find((entry) => entry.isFile() && entry.name.toLowerCase() === expectedName);
+    if (!match) continue;
+    return {
+      binary: path.join(versionsDir, dir, match.name),
+      version: /^\d+(?:\.\d+){1,3}$/.test(dir) ? dir : '',
+    };
+  }
+  return { binary: cleaned, version: '' };
+}
+
+function resolveOfficialTarget(target, platform) {
+  if (!target || target.clientType !== 'official' || platform !== 'win32') return target;
+  const resolved = resolveOfficialWindowsBinary(target.binary, target.profileId, { platform });
+  const currentBinary = clean(target.binary);
+  const binaryChanged = Boolean(resolved.binary) && resolved.binary.toLowerCase() !== currentBinary.toLowerCase();
+  const versionChanged = Boolean(resolved.version) && clean(target.version) !== resolved.version;
+  if (!binaryChanged && !versionChanged) return target;
+  return validateTarget({
+    ...target,
+    ...(binaryChanged ? { binary: resolved.binary, processNames: [path.win32.basename(resolved.binary)] } : {}),
+    ...(versionChanged ? { version: resolved.version } : {}),
+  }, { platform });
 }
 
 function emptyTarget(configured = false, source = 'default') {
@@ -173,6 +277,39 @@ function findAuthFile(authDir, stem) {
   return matches.length === 1 ? path.join(authDir, matches[0]) : '';
 }
 
+// macOS 企业客户端的 Electron 进程名固定为 Electron，不能像 Windows/Linux
+// 一样从可执行文件名推导凭据文件。优先用 .app 名称生成精确文件名，
+// 再在 auth 目录中选择唯一的带后缀凭据，避免被历史遗留的官方文件遮蔽。
+function findMacAuthFile(authDir, appName, profileId) {
+  const canonical = path.join(authDir, profileId === 'workbuddy-ai'
+    ? 'workbuddy-desktop-ai.info'
+    : 'workbuddy-desktop.info');
+  let names;
+  try {
+    names = fs.readdirSync(authDir).filter((name) => /^workbuddy-desktop(?:-[^/]+)?\.info$/i.test(name));
+  } catch (_) {
+    return canonical;
+  }
+  const officialName = profileId === 'workbuddy-ai' ? 'WorkBuddy AI' : 'WorkBuddy';
+  if (clean(appName).toLowerCase() === officialName.toLowerCase()) return canonical;
+  const suffix = clean(appName).replace(/^workbuddy(?:\s*ai)?[\s_-]*/i, '').trim();
+  if (suffix) {
+    const exact = path.join(authDir, `workbuddy-desktop-${suffix}.info`);
+    if (names.some((name) => name === path.basename(exact))) return exact;
+  }
+  const custom = names.filter((name) => !/^workbuddy-desktop(?:-ai)?\.info$/i.test(name));
+  if (custom.length === 1) return path.join(authDir, custom[0]);
+  if (suffix && custom.length > 1) {
+    const tokens = suffix.toLowerCase().split(/[^a-z0-9\u0080-\uffff]+/).filter((token) => token.length > 1);
+    const matched = custom.filter((name) => {
+      const lower = name.toLowerCase();
+      return tokens.length > 0 && tokens.every((token) => lower.includes(token));
+    });
+    if (matched.length === 1) return path.join(authDir, matched[0]);
+  }
+  return canonical;
+}
+
 function buildTargetFromBinary(options = {}) {
   const platform = options.platform || process.platform;
   const pathApi = platformPath(platform);
@@ -180,6 +317,18 @@ function buildTargetFromBinary(options = {}) {
   if (!binary || !isAbsolute(binary, platform)) throw new Error(platform === 'win32' ? '请选择完整的 WorkBuddy .exe 路径' : '请选择完整的 WorkBuddy 应用可执行文件路径');
   const processName = pathApi.basename(binary);
   if (platform === 'win32' && !/\.exe$/i.test(processName)) throw new Error('请选择 WorkBuddy 的 .exe 主程序');
+  // 5.12+ 官方主程序 WorkBuddy-app.exe / WorkBuddyAI-app.exe 与顶层启动器属于同
+  // 一个官方客户端；如果按 exe 名推导企业数据根（~/.workbuddy-app）会找不到真实
+  // 的 ~/.workbuddy、auth 文件和账号能力（issue #10）。保留安装路径并沿用 profile
+  // 默认数据源，只记录 official 目标。
+  if (platform === 'win32' && isOfficialWindowsMain(binary, options.profileId)) {
+    return buildOfficialTargetFromBinary({
+      binary,
+      version: clean(options.version),
+      profileId: clean(options.profileId) || 'workbuddy-cn',
+      platform,
+    });
+  }
   // Linux：没有 .app 包，安装目录里就是 Electron 主程序（实测 5.5.4: /opt/WorkBuddy/workbuddy）。
   // 数据根沿用 ~/.workbuddy（CN）/ ~/.workbuddy-ai（AI），登录凭据在 $XDG_DATA_HOME 下，
   // 与 macOS 同构、仅根不同。海外版常以独立 HOME 启动，此时 os.homedir() 即隔离 HOME。
@@ -228,7 +377,7 @@ function buildTargetFromBinary(options = {}) {
       authFile,
       sessionDb: posixPath.join(dataRoot, 'workbuddy.db'),
       modelsFile: posixPath.join(dataRoot, 'models.json'),
-      apiHost: ai ? 'https://www.workbuddy.ai' : 'https://www.codebuddy.cn',
+      apiHost: ai ? 'https://www.workbuddy.ai' : 'https://www.workbuddy.cn',
       // 归属提示必须能区分「同一应用的多个实例」。CN 与 AI 的可执行文件**同名**
       // （都叫 workbuddy），若把裸应用名写进 targetHints，海外版会把国内版的页面
       // 认成自己的注入目标，导致跨实例注入。改用「安装目录 + 端专属标记」，
@@ -252,6 +401,13 @@ function buildTargetFromBinary(options = {}) {
     const extensionAuth = posixPath.join(appSupport, 'CodeBuddyExtension', 'Data', 'Public', 'auth');
     const ai = profileId === 'workbuddy-ai';
     const workbuddyRoot = posixPath.join(home, ai ? '.workbuddy-ai' : '.workbuddy');
+    const authFile = findMacAuthFile(extensionAuth, appName, profileId);
+    let apiHost = ai ? 'https://www.workbuddy.ai' : 'https://www.workbuddy.cn';
+    try {
+      if (fs.existsSync(authFile)) {
+        apiHost = apiHostFromAuth(JSON.parse(fs.readFileSync(authFile, 'utf8'))) || apiHost;
+      }
+    } catch (_) {}
     return validateTarget({
       schemaVersion: 1,
       clientType: 'enterprise',
@@ -259,10 +415,10 @@ function buildTargetFromBinary(options = {}) {
       binary,
       version: clean(options.version),
       processNames: [processName],
-      authFile: posixPath.join(extensionAuth, ai ? 'workbuddy-desktop-ai.info' : 'workbuddy-desktop.info'),
+      authFile,
       sessionDb: posixPath.join(workbuddyRoot, 'workbuddy.db'),
       modelsFile: posixPath.join(workbuddyRoot, 'models.json'),
-      apiHost: ai ? 'https://www.workbuddy.ai' : 'https://www.codebuddy.cn',
+      apiHost,
       targetHints: [appName].filter(Boolean),
       cdp: { mode: 'argument', port },
       capabilities: { accounts: true, sessions: true, models: true, stashPrompt: true, theme: true, checkin: true },
@@ -296,7 +452,7 @@ function buildTargetFromBinary(options = {}) {
     ...(apiHost ? { apiHost } : {}),
     targetHints: [stem, apiHost ? new URL(apiHost).hostname : ''].filter(Boolean),
     cdp: { mode: 'environment', port },
-    capabilities: { accounts: !!authFile, sessions: true, models: true, stashPrompt: true, theme: true, checkin: false },
+    capabilities: { accounts: !!authFile, sessions: true, models: true, stashPrompt: true, theme: true, checkin: !!authFile },
   }, { platform });
 }
 
@@ -306,9 +462,9 @@ function buildOfficialTargetFromBinary(options = {}) {
   const binary = clean(options.binary);
   const profileId = clean(options.profileId) || 'workbuddy-cn';
   if (!binary || !isAbsolute(binary, platform)) throw new Error('请选择完整的 WorkBuddy .exe 路径');
-  const expectedName = profileId === 'workbuddy-ai' ? 'WorkBuddyAI.exe' : 'WorkBuddy.exe';
-  if (pathApi.basename(binary).toLowerCase() !== expectedName.toLowerCase()) {
-    throw new Error(`当前安装包的官方客户端必须是 ${expectedName}`);
+  if (!isOfficialWindowsMain(binary, profileId)) {
+    const expected = OFFICIAL_WINDOWS_MAIN_NAMES[profileId] || OFFICIAL_WINDOWS_MAIN_NAMES['workbuddy-cn'];
+    throw new Error(`当前安装包的官方客户端必须是 ${expected.join(' 或 ')}`);
   }
   return validateTarget({
     schemaVersion: 1,
@@ -322,6 +478,19 @@ function buildOfficialTargetFromBinary(options = {}) {
     cdp: { mode: 'argument', port: profileId === 'workbuddy-ai' ? 9223 : 9222 },
     capabilities: {},
   }, { platform });
+}
+
+// 1.5.2 及更早版本会把 versions\<ver>\WorkBuddy-app.exe 保存成 enterprise target，
+// 导致 dataRoot/authFile/capabilities 全部按错误的 exe 名推导。读取旧 target 时纠正为
+// official，避免用户升级后仍看到空账号页（issue #10）。
+function normalizePersistedTarget(target) {
+  if (!target || target.clientType !== 'enterprise' || !isOfficialWindowsMain(target.binary, target.profileId)) return target;
+  return buildOfficialTargetFromBinary({
+    binary: target.binary,
+    version: clean(target.version),
+    profileId: target.profileId,
+    platform: 'win32',
+  });
 }
 
 function readWorkBuddyTarget({ dataDir, profileId, env = process.env, platform = process.platform } = {}) {
@@ -348,11 +517,16 @@ function readWorkBuddyTarget({ dataDir, profileId, env = process.env, platform =
     // target（进程名非 .exe），按当前平台严格校验会误报；先按当前平台尝试，
     // 失败则按另一平台校验，仅平台相关约束（.exe / 绝对路径形态）被放宽。
     try {
-      return { ...validateTarget(merged, { platform }), configured: true, source: envBinary ? 'environment' : 'file' };
+      const normalized = resolveOfficialTarget(normalizePersistedTarget(validateTarget(merged, { platform })), platform);
+      return { ...normalized, configured: true, source: envBinary ? 'environment' : 'file' };
     } catch (error) {
       const fallbackPlatform = platform === 'win32' ? 'darwin' : 'win32';
       if (fallbackPlatform === platform) throw error;
-      return { ...validateTarget(merged, { platform: fallbackPlatform }), configured: true, source: envBinary ? 'environment' : 'file' };
+      const normalized = resolveOfficialTarget(
+        normalizePersistedTarget(validateTarget(merged, { platform: fallbackPlatform })),
+        fallbackPlatform
+      );
+      return { ...normalized, configured: true, source: envBinary ? 'environment' : 'file' };
     }
   }
   if (envBinary) return { configured: true, binary: envBinary, version: envVersion, source: 'environment' };
@@ -421,10 +595,9 @@ function configureFromInstaller(argv = process.argv.slice(2)) {
     process.stdout.write(JSON.stringify({ ok: true, name: pathApi.basename(saved.binary), version: saved.version || '', clientType: saved.clientType }) + '\n');
     return saved;
   }
-  const expectedName = profileId === 'workbuddy-ai' ? 'WorkBuddyAI.exe' : 'WorkBuddy.exe';
-  const official = pathApi.basename(binary).toLowerCase() === expectedName.toLowerCase();
+  const official = isOfficialWindowsMain(binary, profileId);
   const target = official
-    ? buildOfficialTargetFromBinary({ binary, version, profileId, platform: 'win32' })
+    ? resolveOfficialTarget(buildOfficialTargetFromBinary({ binary, version, profileId, platform: 'win32' }), 'win32')
     : buildTargetFromBinary({
       binary,
       version,
@@ -470,6 +643,8 @@ module.exports = {
   buildTargetFromBinary,
   configureFromInstaller,
   inferredProcessNames,
+  officialInstallRoot,
+  resolveOfficialWindowsBinary,
   resolveFromConfig,
   readWorkBuddyTarget,
   removeWorkBuddyTarget,

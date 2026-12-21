@@ -13,6 +13,7 @@ const MAGIC = Buffer.from('WDS4\r\n\x1a\n');
 const HEADER_SIZE = 52;
 const MAX_METADATA = 1024 * 1024;
 const MAX_FILES = 20000;
+const MAX_TRANSFER_SESSIONS = 10000;
 
 function frame(value) {
   const data = Buffer.from(JSON.stringify(value));
@@ -92,7 +93,7 @@ async function* archiveChunks(sessions, options = {}) {
 
 async function writeSessionTransfer(file, sessions, password, options = {}) {
   requiredPassword(password);
-  if (!Array.isArray(sessions) || !sessions.length || sessions.length > 100) throw new Error('单次最多导出 100 个会话');
+  if (!Array.isArray(sessions) || !sessions.length || sessions.length > MAX_TRANSFER_SESSIONS) throw new Error('单次最多导出 10000 个会话');
   const header = Buffer.alloc(HEADER_SIZE); MAGIC.copy(header);
   crypto.randomFillSync(header, 8, 28);
   const key = crypto.scryptSync(password, header.subarray(8, 24), 32);
@@ -142,7 +143,7 @@ async function readSessionTransfer(file, password, staging) {
     const reader = new ChunkReader(gunzip), sessions = [];
     try {
       const root = await reader.metadata();
-      if (root.type !== 'archive' || root.version !== 4 || !Number.isInteger(root.count) || root.count < 1 || root.count > 100) throw new Error('会话归档元数据无效');
+      if (root.type !== 'archive' || root.version !== 4 || !Number.isInteger(root.count) || root.count < 1 || root.count > MAX_TRANSFER_SESSIONS) throw new Error('会话归档元数据无效');
       const ids = new Set();
       for (let i = 0; i < root.count; i++) {
         const meta = await reader.metadata();
@@ -199,7 +200,7 @@ function createSessionExportJobs({ prepare, directory, brand = 'WorkDaddy', writ
   let latest = null, active = null, pending = Promise.resolve();
   const publicJob = job => job ? { ...job } : null;
   function get(id) { return publicJob(id ? jobs.get(id) : latest); }
-  function start(ids, password) {
+  function start(ids, password, options = {}) {
     requiredPassword(password);
     if (active) throw new Error('正在导出会话，请等待完成或取消');
     const job = { id: crypto.randomUUID(), status: 'preparing', running: true, count: 0,
@@ -213,7 +214,7 @@ function createSessionExportJobs({ prepare, directory, brand = 'WorkDaddy', writ
         // Yield before collecting files or deriving keys, letting POST return immediately.
         await new Promise(resolve => setImmediate(resolve));
         controller.signal.throwIfAborted();
-        const sessions = await prepare(ids);
+        const sessions = await prepare(ids, options || {});
         controller.signal.throwIfAborted();
         job.count = sessions.length;
         job.totalBytes = sessions.reduce((sum, session) => sum + session.files.reduce((bytes, file) => bytes + file.size, 0), 0);
